@@ -136,9 +136,7 @@ class Theme:
     cat_other: str = "#9e9e9e"
 
     # -- dust (many tiny files, too small for a cell) -------------------------------
-    dust_rim: str = "#6a6a6a"    # dotted rim of the dust circle, at rest
-    dust_rim_hot: str = "#a3a3a3"  # dotted rim of the dust circle, hovered
-    dust_fill: str = "#787878"   # faint fill of the dust circle
+    dust_fill: str = "#787878"   # barely visible fill of the dust circle (no rim)
     dust_spark: str = "#dcdcdc"  # one pixel per tiny file inside the dust circle
     share_loading: str = "#3c3c3c"  # "Loading" segment of the footer share bar
 

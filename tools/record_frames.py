@@ -186,8 +186,7 @@ def main() -> int:
         return a
 
     def busy() -> bool:
-        return (view.zoom is not None or view.morph is not None
-                or view._pending_nav is not None)
+        return view._nav_busy()
 
     def settled() -> bool:
         """Everything is loaded and at rest: the fades are over and no loader or

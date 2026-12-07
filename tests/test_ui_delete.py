@@ -164,7 +164,7 @@ def test_link_click_opens_the_panel_at_the_cursor_and_keeps_the_camera(view):
     assert view.hover_link == 0, "the pointer hovers the link"
 
     before = view._fit()
-    assert view.zoom is None and view.morph is None
+    assert not view._nav_busy()
     press(view, x, y)
 
     assert view.panel is not None, "one click opens the link's action panel"
@@ -175,7 +175,7 @@ def test_link_click_opens_the_panel_at_the_cursor_and_keeps_the_camera(view):
     after = view._fit()
     for a, b in zip(before, after):
         assert abs(a - b) <= 1e-6, "the camera must not move on a link click"
-    assert view.zoom is None and view.morph is None
+    assert not view._nav_busy()
 
 
 # --------------------------------------------------------------------------- #

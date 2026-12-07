@@ -210,11 +210,11 @@ class CloudPaint:
             self.load_marks["first_paint_start"] = time.perf_counter()
         t_paint = time.perf_counter()
         self.sprite_deadline = t_paint + self.SPRITE_BUDGET
-        self.text_deadline = 0.0 if self.scene_only else self.TEXT_BUDGET
+        self.text_deadline = self.TEXT_BUDGET
         self._text_spent = 0.0
         self._text_new_glyphs = 0
         self._text_hit_budget = False
-        if self.settle_frames > 0 and not self.scene_only:
+        if self.settle_frames > 0:
             # Settle frame: clear to the background only.  The scene is at ~0 fade
             # anyway, and the frame that pays the one-time costs (backdrop buffer,
             # first text, full present) runs a few frames later, on the view itself.
@@ -265,22 +265,38 @@ class CloudPaint:
                     round(self._arrival(c) * 20),
                     c.tint.rgba() if c.tint is not None else 0,
                     len(c.groups),
+                    bool(getattr(c, "_coalescing", False)),
+                    bool(getattr(c, "_hide_membrane", False)),
+                    round(getattr(c, "_body_alpha", 1.0) * 20),
                     tuple((round(g.px * s), round(g.py * s)) for g in c.groups if g.px or g.py),
                 ) for i, c in enumerate(self.clouds)
                   if not self._dot_cull(ox + c.x * s, oy + c.y * s, c.r * s, w_v, h_v))
+                ring_sig = tuple((
+                    ri, round(ox + rc.x * s), round(oy + rc.y * s), round(rc.r * s),
+                    round(self.glow.get(("r", ri), 0.0) * 20),
+                    bool(getattr(rc, "_coalescing", False)),
+                    round(getattr(rc, "_body_alpha", 1.0) * 20),
+                ) for ri, rc in enumerate(getattr(self, "_ring_clouds", ()))
+                  if not self._dot_cull(ox + rc.x * s, oy + rc.y * s, rc.r * s, w_v, h_v))
+                gather_sig = tuple((
+                    round(ox + gc.x * s), round(oy + gc.y * s), round(gc.r * s),
+                    round(getattr(gc, "_body_alpha", 1.0) * 20),
+                ) for gc in getattr(self, "_gathering_clouds", ()))
+                shell_sig = tuple((
+                    round(sh.x), round(sh.y), round(sh.rx), round(sh.ry),
+                    round(sh.rim_alpha * 20),
+                ) for sh in getattr(self, "_shells", ()))
                 bg_key = (
                     pw, ph, round(s, 5), round(ox, 1), round(oy, 1),
                     # The motion flag drives the shaders' wobble/spin terms baked into the FBO.
-                    # mem_k: the zoomed cloud's membrane dissolve is baked into the rows too
-                    # (the backdrop FBO key must hold every baked input, PITFALLS.md).
-                    round(fade, 3), round(inner_alpha, 3), round(self._zoom_membrane_k(), 3),
+                    round(fade, 3), round(inner_alpha, 3),
                     id(self.clouds), bool(motion_flag),
                     # The membrane/cell look uniforms are baked into the FBO
                     # too (the software backdrop draws the file cells, and the
                     # sprite caches key on them; PITFALLS.md).
                     _look_values(),
                     theme.current().mono_dirt if self.look == "mono" else 0.0,
-                    self._rgbf(theme.color("bg")), vis_sig,
+                    self._rgbf(theme.color("bg")), vis_sig, ring_sig, gather_sig, shell_sig,
                     hot_set if sw else None,
                     self.show_subfolders,
                     self.display_quality,
@@ -364,7 +380,7 @@ class CloudPaint:
             if inner_alpha > 0.01:
                 qp.setOpacity(fade * inner_alpha)
                 self._paint_dots(qp, s, ox, oy, t)
-        if startup_phase is None and not self.scene_only and self.analysis_badges:
+        if startup_phase is None and self.analysis_badges:
             qp.setOpacity(fade)
             self._paint_badges(qp, s, ox, oy, t)
         if labels_alpha > 0.01:
@@ -385,35 +401,6 @@ class CloudPaint:
             finally:
                 self._frame_label_rects = None
                 self._frame_exclude_rects = None
-        if self.scene_only:
-            qp.end()
-            if "first_paint_end" not in self.load_marks:
-                self.load_marks["first_paint_end"] = time.perf_counter()
-            return
-        morph = self.morph
-        if morph is not None:
-            _, pic, (ms, mox, moy), wait, t_f = morph
-            r = s / ms
-            shrinking = r < 0.999
-            has_target = 0 <= wait < len(self.clouds)
-            lighten = shrinking and theme.color("bg").lightness() < 128
-            if not shrinking or has_target or lighten:
-                mfade = 0.0 if t_f is None else min(1.0, (time.monotonic() - t_f) / self.MORPH_S)
-                qp.save()
-                qp.setOpacity((1 - mfade) ** 2)
-                qp.setRenderHint(QPainter.SmoothPixmapTransform, True)
-                if shrinking and has_target:
-                    c = self.clouds[wait]
-                    cx, cy = ox + c.x * s, oy + c.y * s
-                    clip = QPainterPath()
-                    clip.addEllipse(QPointF(cx, cy), max(1.0, c.r * s), max(1.0, c.r * s))
-                    qp.setClipPath(clip)
-                if lighten:
-                    qp.setCompositionMode(QPainter.CompositionMode_Lighten)
-                qp.translate(ox - mox * r, oy - moy * r)
-                qp.scale(r, r)
-                qp.drawPixmap(QPointF(0, 0), pic)
-                qp.restore()
         qp.setRenderHint(QPainter.Antialiasing, True)      # overlays only; the scene is sprites
         if chrome_alpha > 0.01:
             # Interactive overlays (header, footer, hover tip, info box) must never render
@@ -739,8 +726,8 @@ class CloudPaint:
             return QColor(lum, lum, lum, col.alpha())
 
         def paint(p: QPainter, c: QPointF, r: float) -> None:
-            p.setPen(QPen(_grey(theme.color("dust_rim_hot") if hot else theme.color("dust_rim")), 1, Qt.DotLine))
-            p.setBrush(_grey(theme.tint("dust_fill", 40)))
+            p.setPen(Qt.NoPen)
+            p.setBrush(_grey(theme.tint("dust_fill", 24 if hot else 8)))
             if shape == gpu.CIRCLE:
                 p.drawEllipse(c, r, r)
             else:
@@ -850,56 +837,83 @@ class CloudPaint:
             return 1.0
         return blend
 
-    def _zoom_membrane_k(self) -> float:
-        """Alpha factor for the zoomed cloud's outer membrane during a zoom: 1
-        outside a zoom; dissolves from u = 0.45 to 0 at u = 0.95, so the parent
-        picture at the switch frame keeps only the bubble that becomes the
-        child's cloud.  ``_zoom_u`` mirrors the zoom-out, so the membrane is
-        absent at the start of a way-back zoom and back at its end."""
-        if self.zoom is None:
-            return 1.0
-        u = self._zoom_u()
-        return 1.0 - self._smooth(min(1.0, max(0.0, (u - 0.45) / 0.5)))
-
     def _backdrop_rows(self, s: float, ox: float, oy: float, inner_alpha: float = 1.0):
-        """Folder membranes, then subfolder bubbles, in screen pixels
-        (culled to the viewport)."""
+        """Dissolving/coalescing shells, ring siblings, active clouds, and gathering
+        membranes, plus subfolder bubbles, in screen pixels (culled to the viewport)."""
         out = []
         grp = self._rgbf(theme.color("subfolder"))
         neutral_rgb = self._rgbf(theme.color("folder_tint"))
         M = gpu.MEMBRANE
         startup_phase = self.startup_phase
         w, h = self.width(), self.height()
-        zoom = self.zoom
-        zoom_ci = zoom[1] if zoom is not None and 0 <= zoom[1] < len(self.clouds) else -1
-        mem_k = self._zoom_membrane_k() if zoom_ci >= 0 else 1.0
         mono = self.look == "mono"
+        a0 = 0.46
+
+        # Layer 1: Dissolving / coalescing opened-folder membrane shells
+        if startup_phase is None:
+            for sh in getattr(self, "_shells", ()):
+                sr = 0.5 * (sh.rx + sh.ry)
+                if sr < 1.0 or sh.rim_alpha < 0.008 or self._dot_cull(sh.x, sh.y, sr, w, h):
+                    continue
+                srgb = self._rgbf(sh.color or theme.color("folder_tint"))
+                sa = sh.rim_alpha if mono else min(1.0, sh.rim_alpha * 0.72)
+                out.append((sh.x, sh.y, sr, M, *srgb, sa, sh.world_r, self._seed(sh.path), 0.0, 0.0))
+
+        # Layer 2: Loose ring sibling membranes (always fully opaque, never dissolved)
+        if startup_phase is None:
+            for ri, rc in enumerate(getattr(self, "_ring_clouds", ())):
+                if getattr(rc, "_coalescing", False):
+                    continue
+                ba = getattr(rc, "_body_alpha", 1.0)
+                rr = rc.r * s
+                cx, cy = ox + rc.x * s, oy + rc.y * s
+                if rr < 0.5 or ba < 0.012 or self._dot_cull(cx, cy, rr, w, h):
+                    continue
+                rgb = self._rgbf(rc.tint or theme.color("folder_tint"))
+                glow = self.glow.get(("r", ri), 0.0)
+                a_tot = 1.0 if mono else (a0 + 0.4 * glow * (1.0 - a0) if glow > 0.01 else a0)
+                out.append((cx, cy, rr, M, *rgb, a_tot * ba,
+                            getattr(rc, "_base_r", rc.r), self._seed(rc.path), 0.0, 0.0))
+                if self.show_subfolders and inner_alpha > 0.01 and rc.groups:
+                    gs = s * getattr(rc, "_rad_scale", 1.0)
+                    ga = (1.0 if mono else 0.36) * inner_alpha * ba
+                    for g in rc.groups:
+                        gr = g.r * gs
+                        if gr < 2.0:
+                            continue
+                        gx = cx + (g.x + g.px) * gs
+                        gy = cy + (g.y + g.py) * gs
+                        if self._dot_cull(gx, gy, gr, w, h):
+                            continue
+                        g_rgb = self._rgbf(g.tint) if g.tint is not None else grp
+                        out.append((gx, gy, gr, M, *g_rgb, ga, g.r, self._seed(g.path), 0.0, 0.0))
+
+        # Layer 3: Active folder clouds and their subfolder bubbles
         for ci, c in enumerate(self.clouds):
             cx, cy = ox + c.x * s, oy + c.y * s
             if startup_phase is not None:
                 rr, deform_amp, phase_d, freq_d, tint_blend, rad_scale = self._startup_cell_visual(c, s)
                 seed = phase_d            # the embryo's phase doubles as the dirt seed
+                ba = 1.0
             else:
                 rr = c.r * s
                 deform_amp = freq_d = 0.0
                 seed = self._seed(c.path)
                 tint_blend = self._tint_blend(c)
-                rad_scale = 1.0
-            if rr < 0.5 or self._dot_cull(cx, cy, rr * (1.0 + deform_amp), w, h):
+                rad_scale = getattr(c, "_rad_scale", 1.0)
+                ba = getattr(c, "_body_alpha", 1.0)
+            if rr < 0.5 or ba < 0.012 or self._dot_cull(cx, cy, rr * (1.0 + deform_amp), w, h):
                 continue
             target_rgb = self._rgbf(c.tint or theme.color("folder_tint"))
             rgb = (tuple(n + (v - n) * tint_blend for n, v in zip(neutral_rgb, target_rgb))
                    if tint_blend < 1.0 else target_rgb)
             glow = self.glow.get(("c", ci), 0.0) if startup_phase is None else 0.0
-            a0 = 0.46
             a_tot = 1.0 if mono else (a0 + 0.4 * glow * (1.0 - a0) if glow > 0.01 else a0)
-            k = mem_k if ci == zoom_ci else 1.0
-            if k >= 0.01:
-                # The glow slot carries the world radius (the membrane shader reads
-                # it there to pick the dirt tile; zoom never swaps tiles).
-                out.append((cx, cy, rr, M, *rgb, a_tot * k, c.r, seed, deform_amp, freq_d))
-            if self.show_subfolders and inner_alpha > 0.01 and c.groups:
-                a = (1.0 if mono else 0.36) * inner_alpha * self._arrival(c)
+            if not getattr(c, "_coalescing", False) and not getattr(c, "_hide_membrane", False):
+                world_r = getattr(c, "_base_r", c.r) if startup_phase is None else c.r
+                out.append((cx, cy, rr, M, *rgb, a_tot * ba, world_r, seed, deform_amp, freq_d))
+            if self.show_subfolders and inner_alpha > 0.01 and c.groups and not getattr(c, "_coalescing", False):
+                a = (1.0 if mono else 0.36) * inner_alpha * self._arrival(c) * ba
                 gs = s * rad_scale
                 for g in c.groups:
                     gr = g.r * gs
@@ -911,6 +925,19 @@ class CloudPaint:
                         continue
                     g_rgb = self._rgbf(g.tint) if g.tint is not None else grp
                     out.append((gx, gy, gr, M, *g_rgb, a, g.r, self._seed(g.path), 0.0, 0.0))
+
+        # Layer 4: Transient gathering children coalescing back into a restoring parent bubble
+        if startup_phase is None:
+            for gc in getattr(self, "_gathering_clouds", ()):
+                ba = getattr(gc, "_body_alpha", 1.0)
+                rr = gc.r * s
+                cx, cy = ox + gc.x * s, oy + gc.y * s
+                if rr < 0.8 or ba < 0.012 or self._dot_cull(cx, cy, rr, w, h):
+                    continue
+                rgb = self._rgbf(gc.tint or theme.color("folder_tint"))
+                a_tot = 1.0 if mono else a0
+                out.append((cx, cy, rr, M, *rgb, a_tot * ba,
+                            getattr(gc, "_base_r", gc.r), self._seed(gc.path), 0.0, 0.0))
         return gpu.rows(out)
 
     def _filter_quality_rows(self, rows, bx, by, owner):
@@ -980,6 +1007,8 @@ class CloudPaint:
         a missing one means the last frame still owed that cloud a pass."""
         if self.gpu is None:
             return False
+        if getattr(self, "_ring_rows_pending", False):
+            return True
         slots = self.gpu.slots
         dots = self._slot_dots()
         for ci, c in enumerate(self.clouds):
@@ -1123,12 +1152,47 @@ class CloudPaint:
             if startup_phase is not None:
                 rr, _, _, _, _, rad_scale = self._startup_cell_visual(c, s)
                 draw_scale = s * rad_scale
+                ba = 1.0
             else:
                 rr = c.r * s
-                draw_scale = s
-            if self._dot_cull(cx, cy, rr, w, h):
+                rad_scale = getattr(c, "_rad_scale", 1.0)
+                draw_scale = s * rad_scale
+                ba = getattr(c, "_body_alpha", 1.0)
+            if getattr(c, "_coalescing", False) or ba < 0.012 or self._dot_cull(cx, cy, rr, w, h):
                 continue
-            self.gpu.draw(slot_key, cx, cy, draw_scale, fade * self._arrival(c))
+            self.gpu.draw(slot_key, cx, cy, draw_scale, fade * self._arrival(c) * ba)
+        # Draw already-loaded file cells inside loose ring siblings (shrinking with them)
+        if startup_phase is None and only is None and dust_mode != "skip":
+            ring_static = self.__dict__.setdefault("_gpu_ring_static", {})
+            live_ring_ids: set[int] = set()
+            ring_deferred = False
+            for rc in getattr(self, "_ring_clouds", ()):
+                if not rc.dots or getattr(rc, "_coalescing", False):
+                    continue
+                ba = getattr(rc, "_body_alpha", 1.0)
+                rr = rc.r * s
+                cx, cy = ox + rc.x * s, oy + rc.y * s
+                if rr < 4.0 or ba < 0.012 or self._dot_cull(cx, cy, rr, w, h):
+                    continue
+                rid = id(rc)
+                live_ring_ids.add(rid)
+                rslot = ("ring", rid)
+                keys.add(rslot)
+                rst = ring_static.get(rid)
+                if rst is None or rst[0] is not rc.dots or rst[1] != self.look or rst[2] != self.display_quality:
+                    if built >= self.ROWS_PER_FRAME:
+                        ring_deferred = True
+                        continue
+                    built += 1
+                    rst = ring_static[rid] = (rc.dots, self.look, self.display_quality, *self._cloud_rows(rc))
+                if rslot not in self.gpu.slots or self._slot_dots().get(rslot) is not rc.dots:
+                    self.gpu.upload(rslot, rst[4])
+                    self._slot_dots()[rslot] = rc.dots
+                draw_scale = s * getattr(rc, "_rad_scale", 1.0)
+                self.gpu.draw(rslot, cx, cy, draw_scale, fade * ba)
+            self._ring_rows_pending = ring_deferred
+            for rid in [k for k in ring_static if k not in live_ring_ids]:
+                del ring_static[rid]
         if only is None and exclude is None:
             self.gpu_hot = hot
             for ci in [k for k in self.gpu_static if k >= len(self.clouds)]:
@@ -1171,26 +1235,88 @@ class CloudPaint:
         qp.drawPath(path)
         qp.restore()
 
+    def _blit_membrane(self, qp: QPainter, cx: float, cy: float, rr: float,
+                       world_r: float, path: str, base: QColor) -> None:
+        if self.look == "mono":
+            b, _ = self._bucket(rr)
+            th = theme.current()
+            if th.mono_dirt > 0.0:
+                seed = self._seed(path)
+                variant = 0 if seed < 0.5 else 1
+                bucket = gpu.dirt_bucket(world_r)
+                fam = ("mono_cloud", base.rgb(), variant, bucket,
+                       _look_values(), th.mono_dirt, theme.color("mono_rim").rgba())
+                paint_fn = self._mono_membrane_paint(base, bucket, variant)
+            else:
+                fam = ("mono_cloud", 0, theme.color("mono_rim").rgba())
+                paint_fn = self._mono_membrane_paint()
+            img, b = self._sprite(fam, b, 1.0, paint_fn)
+            self._blit(qp, img, cx, cy, rr / self._rb(b))
+        else:
+            b, _ = self._bucket(rr)
+            seed = self._seed(path)
+            variant = 0 if seed < 0.5 else 1
+            bucket = gpu.dirt_bucket(world_r)
+            img, b = self._sprite(("cloud", base.rgb(), variant, bucket, _look_values()),
+                                  b, 1.0, self._membrane_paint(base, bucket, variant))
+            self._blit(qp, img, cx, cy, rr / self._rb(b))
+
     def _paint_backdrop(self, qp: QPainter, s: float, ox: float, oy: float, t: float,
                         inner_alpha: float = 1.0) -> None:
-        # Every folder is one membrane of the same density: membrane area = folder size / DENSITY
-        # for all folders alike, so folders compare by area just like the files inside them.
         old = qp.opacity()
         neutral = theme.color("folder_tint")
         startup_phase = self.startup_phase
-        zoom = getattr(self, "zoom", None)
-        zoom_ci = zoom[1] if zoom is not None and 0 <= zoom[1] < len(self.clouds) else -1
-        mem_k = self._zoom_membrane_k() if zoom_ci >= 0 else 1.0
+        a0 = 0.46
+
+        # Layer 1: Dissolving / coalescing opened-folder membrane shells
+        if startup_phase is None:
+            for sh in getattr(self, "_shells", ()):
+                sr = 0.5 * (sh.rx + sh.ry)
+                if sr < 1.0 or sh.rim_alpha < 0.008:
+                    continue
+                sa = sh.rim_alpha if self.look == "mono" else min(1.0, sh.rim_alpha * 0.72)
+                qp.setOpacity(old * sa)
+                self._blit_membrane(qp, sh.x, sh.y, sr, sh.world_r, sh.path, sh.color or neutral)
+
+        # Layer 2: Loose ring sibling membranes (always opaque)
+        if startup_phase is None:
+            for ri, rc in enumerate(getattr(self, "_ring_clouds", ())):
+                if getattr(rc, "_coalescing", False):
+                    continue
+                ba = getattr(rc, "_body_alpha", 1.0)
+                rr = rc.r * s
+                if rr < 0.5 or ba < 0.012:
+                    continue
+                cx, cy = ox + rc.x * s, oy + rc.y * s
+                base = rc.tint or neutral
+                glow = self.glow.get(("r", ri), 0.0)
+                a_tot = 1.0 if self.look == "mono" else (a0 + 0.4 * glow * (1.0 - a0) if glow > 0.01 else a0)
+                qp.setOpacity(old * a_tot * ba)
+                self._blit_membrane(qp, cx, cy, rr, getattr(rc, "_base_r", rc.r), rc.path, base)
+                if self.show_subfolders and inner_alpha > 0.01 and rc.groups:
+                    qp.setOpacity(old * (1.0 if self.look == "mono" else 0.36) * inner_alpha * ba)
+                    gs = s * getattr(rc, "_rad_scale", 1.0)
+                    for g in rc.groups:
+                        gr = g.r * gs
+                        if gr < 2.0:
+                            continue
+                        grp = g.tint or theme.color("subfolder")
+                        self._blit_membrane(qp, cx + (g.x + g.px) * gs, cy + (g.y + g.py) * gs,
+                                            gr, g.r, g.path, grp)
+
+        # Layer 3: Active folder clouds and their subfolder bubbles
         for ci, c in enumerate(self.clouds):
             cx, cy = ox + c.x * s, oy + c.y * s
             if startup_phase is not None:
                 rr, deform_amp, phase_d, freq_d, tint_blend, rad_scale = self._startup_cell_visual(c, s)
+                ba = 1.0
             else:
                 rr = c.r * s
                 deform_amp = phase_d = freq_d = 0.0
                 tint_blend = self._tint_blend(c)
-                rad_scale = 1.0
-            if rr < 0.5:
+                rad_scale = getattr(c, "_rad_scale", 1.0)
+                ba = getattr(c, "_body_alpha", 1.0)
+            if rr < 0.5 or ba < 0.012:
                 continue
             target_col = c.tint or neutral   # hover never changes the colour, it only brightens
             if tint_blend < 1.0:
@@ -1201,101 +1327,74 @@ class CloudPaint:
                 )
             else:
                 base = target_col
-            # Same tint/opacity as the GPU backdrop rows (_backdrop_rows):
-            # hover glow brightens the single membrane instead of compositing a
-            # second overlay.
             glow = self.glow.get(("c", ci), 0.0) if startup_phase is None else 0.0
-            a0 = 0.46
             a_tot = 1.0 if self.look == "mono" else (a0 + 0.4 * glow * (1.0 - a0) if glow > 0.01 else a0)
-            k = mem_k if ci == zoom_ci else 1.0
-            if k >= 0.01:
-                qp.setOpacity(old * a_tot * k)
+            if not getattr(c, "_coalescing", False) and not getattr(c, "_hide_membrane", False):
+                qp.setOpacity(old * a_tot * ba)
                 if deform_amp > 0.001:
                     self._paint_deformed_membrane(qp, cx, cy, rr, base, deform_amp, phase_d, freq_d, t,
                                                   mono=self.look == "mono")
-                elif self.look == "mono":
-                    b, _ = self._bucket(rr)
-                    th = theme.current()
-                    if th.mono_dirt > 0.0:
-                        seed = self._seed(c.path)
-                        variant = 0 if seed < 0.5 else 1
-                        bucket = gpu.dirt_bucket(c.r)
-                        fam = ("mono_cloud", base.rgb(), variant, bucket,
-                               _look_values(), th.mono_dirt, theme.color("mono_rim").rgba())
-                        paint_fn = self._mono_membrane_paint(base, bucket, variant)
-                    else:
-                        fam = ("mono_cloud", 0, theme.color("mono_rim").rgba())
-                        paint_fn = self._mono_membrane_paint()
-                    img, b = self._sprite(fam, b, 1.0, paint_fn)
-                    self._blit(qp, img, cx, cy, rr / self._rb(b))
                 else:
-                    b, rb = self._bucket(rr)
-                    seed = self._seed(c.path)
-                    variant = 0 if seed < 0.5 else 1
-                    bucket = gpu.dirt_bucket(c.r)
-                    img, b = self._sprite(("cloud", base.rgb(), variant, bucket, _look_values()),
-                                          b, 1.0, self._membrane_paint(base, bucket, variant))
-                    rb = self._rb(b)
-                    self._blit(qp, img, cx, cy, rr / rb)
-            # Second level: subfolder bubbles, taking their dominant content colour.
-            if self.show_subfolders and inner_alpha > 0.01 and c.groups:
-                qp.setOpacity(old * (1.0 if self.look == "mono" else 0.36) * inner_alpha * self._arrival(c))
+                    world_r = getattr(c, "_base_r", c.r) if startup_phase is None else c.r
+                    self._blit_membrane(qp, cx, cy, rr, world_r, c.path, base)
+            if self.show_subfolders and inner_alpha > 0.01 and c.groups and not getattr(c, "_coalescing", False):
+                qp.setOpacity(old * (1.0 if self.look == "mono" else 0.36) * inner_alpha * self._arrival(c) * ba)
                 gs = s * rad_scale
                 for g in c.groups:
                     gr = g.r * gs
                     if gr < 2.0:
                         continue
-                    gb, grb = self._bucket(gr)
                     grp = g.tint or theme.color("subfolder")
-                    if self.look == "mono":
-                        th = theme.current()
-                        if th.mono_dirt > 0.0:
-                            gseed = self._seed(g.path)
-                            gvariant = 0 if gseed < 0.5 else 1
-                            gbucket = gpu.dirt_bucket(g.r)
-                            gfam = ("mono_cloud", grp.rgb(), gvariant, gbucket,
-                                    _look_values(), th.mono_dirt, theme.color("mono_rim").rgba())
-                            gpaint = self._mono_membrane_paint(grp, gbucket, gvariant)
-                        else:
-                            gfam = ("mono_cloud", 0, theme.color("mono_rim").rgba())
-                            gpaint = self._mono_membrane_paint()
-                        gimg, gb = self._sprite(gfam, gb, 1.0, gpaint)
-                    else:
-                        gseed = self._seed(g.path)
-                        gvariant = 0 if gseed < 0.5 else 1
-                        gbucket = gpu.dirt_bucket(g.r)
-                        gimg, gb = self._sprite(("cloud", grp.rgb(), gvariant, gbucket, _look_values()),
-                                                gb, 1.0,
-                                                self._membrane_paint(grp, gbucket, gvariant))
-                    grb = self._rb(gb)
-                    gx = cx + (g.x + g.px) * gs
-                    gy = cy + (g.y + g.py) * gs
-                    self._blit(qp, gimg, gx, gy, gr / grb)
+                    self._blit_membrane(qp, cx + (g.x + g.px) * gs, cy + (g.y + g.py) * gs,
+                                        gr, g.r, g.path, grp)
+
+        # Layer 4: Transient gathering children coalescing into a restoring bubble
+        if startup_phase is None:
+            for gc in getattr(self, "_gathering_clouds", ()):
+                ba = getattr(gc, "_body_alpha", 1.0)
+                rr = gc.r * s
+                if rr < 0.8 or ba < 0.012:
+                    continue
+                cx, cy = ox + gc.x * s, oy + gc.y * s
+                a_tot = 1.0 if self.look == "mono" else a0
+                qp.setOpacity(old * a_tot * ba)
+                self._blit_membrane(qp, cx, cy, rr, getattr(gc, "_base_r", gc.r), gc.path, gc.tint or neutral)
         qp.setOpacity(old)
 
     def _paint_dots(self, qp: QPainter, s: float, ox: float, oy: float, t: float) -> None:
         qp.setFont(self.font_small)
         fm = QFontMetrics(self.font_small)
         startup_phase = self.startup_phase
-        moving = (startup_phase is not None or self.zoom is not None
-                  or self.morph is not None)
+        moving = startup_phase is not None or getattr(self, "_nav_animating", False)
         base_opacity = qp.opacity()
-        for ci, c in enumerate(self.clouds):
+        # Include ring clouds' already-loaded dots (shrinking cleanly inside their ring bubbles)
+        ring_list = getattr(self, "_ring_clouds", ()) if startup_phase is None else ()
+        all_clouds = [(ci, c, False) for ci, c in enumerate(self.clouds)] + [
+            (-1 - ri, rc, True) for ri, rc in enumerate(ring_list)
+            if rc.dots and rc.r * s >= 4.0
+        ]
+        for ci, c, is_ring in all_clouds:
+            if getattr(c, "_coalescing", False):
+                continue
             if startup_phase is not None:
                 _, _, _, _, _, rad_scale = self._startup_cell_visual(c, s)
+                ba = 1.0
             else:
-                rad_scale = 1.0
-            qp.setOpacity(base_opacity * self._arrival(c))
+                rad_scale = getattr(c, "_rad_scale", 1.0)
+                ba = getattr(c, "_body_alpha", 1.0)
+            if ba < 0.012:
+                continue
+            qp.setOpacity(base_opacity * (1.0 if is_ring else self._arrival(c)) * ba)
             cx, cy = ox + c.x * s, oy + c.y * s
             ds = s * rad_scale
             for di, d in enumerate(c.dots):
-                if rad_scale < 0.999:
+                if rad_scale < 0.999 or is_ring:
                     x = cx + (d.x + d.px) * ds
                     y = cy + (d.y + d.py) * ds
                     rr = d.r * ds
                 else:
                     x, y, rr = self._dot_pos(c, d, s, ox, oy, t)
-                glow = self.glow.get(("d", ci, di), 0.0) if startup_phase is None else 0.0
+                glow = self.glow.get(("d", ci, di), 0.0) if (startup_phase is None and not is_ring) else 0.0
                 if d.gone:
                     # Removed by an action: only a dashed outline stays, it takes no space any more.
                     qp.setPen(QPen(theme.tint("gone", 150), 1, Qt.DashLine))

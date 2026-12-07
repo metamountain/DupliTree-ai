@@ -24,7 +24,7 @@ EXPECTED_DEFAULTS = {
     "cat_programs": "#5b5eb9", "cat_build": "#b95b67", "cat_data": "#b95b8a",
     "cat_3d": "#92b95b", "cat_fonts": "#b95ba9", "cat_text_logs": "#63b95b",
     "cat_code": "#5bb98a", "cat_other": "#9e9e9e",
-    "dust_rim": "#6a6a6a", "dust_rim_hot": "#a3a3a3", "dust_fill": "#787878",
+    "dust_fill": "#787878",
     "dust_spark": "#dcdcdc", "share_loading": "#3c3c3c",
     "link": "#cd7aa1", "link_rest": "#c8c8d2",
     "flow_delete": "#cd7a7a", "status_same": "#7acd7a", "status_differ": "#ccaa7a",

@@ -270,8 +270,7 @@ class CloudSearch:
                 self.search_cam = (wx, wy, s_end)     # the landing camera rests here
                 self.search_fly = None
                 return
-        if (self.search_pending is not None and self.zoom is None
-                and getattr(self, "_pending_nav", None) is None and self.morph is None):
+        if (self.search_pending is not None and not self._nav_busy()):
             hit, armed = self.search_pending
             if now - armed > self.PICK_TIMEOUT_S:
                 self.search_pending = None          # the hit never landed in a scene (e.g. the root)

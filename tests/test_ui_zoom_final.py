@@ -1,23 +1,27 @@
-"""Regression tests for the single-flight zoom-in (task 118a).
+"""Tests for the push-aside + loose organic ring zoom mechanic (task 129).
 
 Covers:
-* Scene landing during the flight (early, mid, late): one smooth retarget -
-  the camera velocity stays continuous (no frame jump above 1.5x the
-  no-retarget flight's own maximum, in log-scale and world-centre screen
-  movement), and the flight ends exactly on the child scene's resting fit.
-* Landing: every child cloud sits at its home from the first frame (no glide)
-  and stays there.
-* Late scene arrival (after ``ZOOM_S``): the flight rests on the provisional
-  goal, the scene installs when it lands, and the remaining camera correction
-  glides smoothly via the critically damped rest ease (zero snap, zero
-  overshoot).
-* Way back (generic zoom-out): the picture rests while the parent scene
-  loads, then one reverse flight from the camera that maps the child fit into
-  the parent onto the parent fit, the picture morph riding it - its per-frame
-  jumps stay within the zoom-in flight's maximum and nothing moves after.
-* Task 107b: the zoomed cloud's outer membrane dissolves during the zoom
-  (mirrored on the way back) while its subfolder bubbles stay fully opaque and
-  every other cloud's rows are untouched.
+* Go-in starts sibling push-aside & membrane dissolve immediately on click (no
+  UI-thread SQL/blocking); only the opened bubble's membrane dissolves while
+  siblings remain fully opaque (`alpha == 1.0`).
+* When the child scene lands from the loader, contents pour out of the clicked
+  bubble, softly pushing siblings aside into a loose, organic ring band
+  preserving cyclic angular order with non-uniform angular spacing and radial
+  jitter, zero overlaps, nothing off-screen or behind chrome, settling in ~1.5 s.
+* Ring siblings are hoverable (tooltip/info/glow) and clickable: clicking a ring
+  sibling switches in place, coalescing the previously opened folder into its
+  ring slot while the newly clicked sibling's contents pour out.
+* Go-out reverses the motion: active children gather into the restoring parent
+  bubble while ring siblings return smoothly to their exact parent layout spots.
+* Deeper descent (depth 0 -> 1 -> 2 -> 1 -> 0) retires ancestor rings in place
+  on-screen and restores them on going back.
+* Mid-flight interrupts reclaim live physics bodies by identity with 0.0 px
+  position jump and 0.0 px/s velocity jump (never a snap).
+* Scene load failure unwinds cleanly, restoring history stacks and scene.
+* Resize while in the loose ring recomputes stage and ring targets with zero
+  overlaps and nothing off-screen.
+* Area-based mass increases with radius, and fixed-timestep accumulator drives
+  continuous integration.
 """
 from __future__ import annotations
 
@@ -30,13 +34,20 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 from duplitree.snapshot import ro_uri, scan
-from duplitree.ui import clouds, gpu
-from duplitree.ui.cloud_loader import Cloud, FolderScene, Group, layout_clouds, read_folder
-from duplitree.ui.cloud_motion import CloudMotion
+from duplitree.ui import cloud_motion, clouds, gpu
+from duplitree.ui.cloud_layout import (
+    RING_EDGE_PAD,
+    RING_MOAT_GAP,
+    compute_ring_targets,
+    compute_stage_box,
+)
+from duplitree.ui.cloud_loader import FolderScene, Group, layout_clouds, read_folder
+from duplitree.ui.cloud_motion import CloudMotion, compute_mass
 from duplitree.ui.clouds import CloudView, MAX_CLOUDS
 
 
@@ -45,21 +56,37 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def _synthetic_two_level_view(qapp, tmp_path, monkeypatch, t0: float = 1000.0):
-    """Build a real two-level RasterCloudView with manual clock and stopped loader.
-
-    Root contains folder ``parent_a`` (dominant, 85 % of bytes) and sibling ``other``.
-    ``parent_a`` contains dominant subfolder ``big_sub`` (~83 % of ``parent_a``) and
-    smaller ``small_sub`` (~17 %), matching the real-world geometry where ``_align``
-    scales differently from fitting the parent membrane alone.
-    """
+def _build_multi_level_view(qapp, tmp_path, monkeypatch, t0: float = 1000.0):
+    """Build a 3-level RasterCloudView (root -> 7 folders -> subfolders -> leaf)
+    with manual clock and stopped loader so scene handoffs are deterministic."""
     root = tmp_path / "tree"
-    (root / "parent_a" / "big_sub").mkdir(parents=True)
-    (root / "parent_a" / "small_sub").mkdir(parents=True)
-    (root / "other").mkdir(parents=True)
-    (root / "parent_a" / "big_sub" / "huge.bin").write_bytes(b"a" * 83_000)
-    (root / "parent_a" / "small_sub" / "mid.bin").write_bytes(b"b" * 17_000)
-    (root / "other" / "side.bin").write_bytes(b"c" * 25_000)
+    # Root has 7 siblings of varied sizes so the loose ring is rich & non-trivial.
+    for name, sz in (
+        ("alpha", 120_000),
+        ("beta", 95_000),
+        ("gamma", 70_000),
+        ("delta", 55_000),
+        ("epsilon", 40_000),
+        ("zeta", 30_000),
+        ("eta", 20_000),
+    ):
+        (root / name).mkdir(parents=True)
+        (root / name / "base.bin").write_bytes(b"x" * (sz // 4))
+
+    # Give alpha 4 subfolders (one with 2 grandchildren for depth-2 tests).
+    for sub, sz in (("a1", 50_000), ("a2", 35_000), ("a3", 20_000), ("a4", 15_000)):
+        (root / "alpha" / sub).mkdir(parents=True)
+        (root / "alpha" / sub / "f.bin").write_bytes(b"a" * sz)
+    (root / "alpha" / "a1" / "deep1").mkdir(parents=True)
+    (root / "alpha" / "a1" / "deep2").mkdir(parents=True)
+    (root / "alpha" / "a1" / "deep1" / "d1.bin").write_bytes(b"d" * 30_000)
+    (root / "alpha" / "a1" / "deep2" / "d2.bin").write_bytes(b"d" * 20_000)
+
+    # Give beta 3 subfolders for ring-sibling click tests.
+    for sub, sz in (("b1", 45_000), ("b2", 30_000), ("b3", 20_000)):
+        (root / "beta" / sub).mkdir(parents=True)
+        (root / "beta" / sub / "f.bin").write_bytes(b"b" * sz)
+
     db = str(tmp_path / "tree.sqlite")
     scan(str(root), db).close()
 
@@ -69,670 +96,522 @@ def _synthetic_two_level_view(qapp, tmp_path, monkeypatch, t0: float = 1000.0):
     v = clouds.RasterCloudView(db)
     for timer in v.findChildren(QTimer):
         timer.stop()
-    v.resize(1600, 900)
+    v.resize(1440, 900)
     v.loader.stop()
     v.loader.join(timeout=10)
     while not v.results.empty():
         v.results.get_nowait()
 
+    ids: dict[str, int] = {}
+    scenes: dict[int, FolderScene] = {}
     with closing(sqlite3.connect(ro_uri(db), uri=True)) as con:
-        root_id = con.execute("SELECT id FROM entries WHERE path = ''").fetchone()[0]
-        pa_id = con.execute("SELECT id FROM entries WHERE path = 'parent_a'").fetchone()[0]
-        big_id = con.execute("SELECT id FROM entries WHERE path = 'parent_a/big_sub'").fetchone()[0]
-        small_id = con.execute("SELECT id FROM entries WHERE path = 'parent_a/small_sub'").fetchone()[0]
+        for path in ("", "alpha", "beta", "gamma", "alpha/a1"):
+            fid = con.execute("SELECT id FROM entries WHERE path = ?", (path,)).fetchone()[0]
+            ids[path] = fid
+            sc = read_folder(con, fid, "tree", MAX_CLOUDS)
+            layout_clouds(
+                sc.clouds, sc.row[4],
+                1440 - 2 * CloudView.MARGIN,
+                900 - CloudView.HEAD - CloudView.FOOT - CloudView.LABEL,
+            )
+            scenes[fid] = sc
 
-        root_scene = read_folder(con, root_id, "tree", MAX_CLOUDS)
-        layout_clouds(root_scene.clouds, root_scene.row[4],
-                      1600 - 2 * CloudView.MARGIN,
-                      900 - CloudView.HEAD - CloudView.FOOT - CloudView.LABEL)
+    # Populate preview groups inside alpha so pour-out can seed from real interior bubbles
+    root_sc = scenes[ids[""]]
+    alpha_cloud = next(c for c in root_sc.clouds if c.id == ids["alpha"])
+    alpha_cloud.groups = [
+        Group(ids["alpha/a1"], "a1", "alpha/a1", 50_000, 3,
+              x=-alpha_cloud.r * 0.25, y=0.0, r=alpha_cloud.r * 0.45)
+    ]
+    alpha_cloud.loaded = True
 
-        # Populate subfolder bubbles inside parent_a with true area-to-bytes radii.
-        pa_cloud = next(c for c in root_scene.clouds if c.id == pa_id)
-        g_big = Group(big_id, "big_sub", "parent_a/big_sub", 83_000, 1)
-        g_small = Group(small_id, "small_sub", "parent_a/small_sub", 17_000, 1)
-        g_big.r = pa_cloud.r * math.sqrt(0.83 * 0.92)
-        g_small.r = pa_cloud.r * math.sqrt(0.17 * 0.92)
-        g_big.x, g_big.y = -g_small.r * 0.6, 0.0
-        g_small.x, g_small.y = g_big.x + g_big.r + g_small.r, 0.0
-        pa_cloud.groups = [g_big, g_small]
-        pa_cloud.loaded = True
-
-        child_scene = read_folder(con, pa_id, "tree", MAX_CLOUDS)
-        layout_clouds(child_scene.clouds, child_scene.row[4],
-                      1600 - 2 * CloudView.MARGIN,
-                      900 - CloudView.HEAD - CloudView.FOOT - CloudView.LABEL,
-                      lambda c: CloudMotion._bubble_of(pa_cloud, c))
-
-    v._install_folder(root_scene)
+    v._install_folder(root_sc)
     v.glow_t = t0
     v.sim_t = t0
     v._tick()
-    return v, clock, root_scene, child_scene, root_id, pa_id, big_id
+    return v, clock, ids, scenes
 
 
 def _deliver_scene(v, scene: FolderScene) -> None:
     v.loader.scene_out.put((v._scene_seq, scene))
 
 
-def _membrane_row(rows, path: str):
-    """The one membrane row (cloud membrane or subfolder bubble) of a folder path."""
-    seed = gpu.membrane_seed(path)
-    hits = [r for r in rows if r[3] == gpu.MEMBRANE and abs(r[9] - seed) < 1e-4]
-    assert len(hits) == 1, f"expected exactly one membrane row for {path}"
-    return hits[0]
-
-
-def _has_membrane_row(rows, path: str) -> bool:
-    seed = gpu.membrane_seed(path)
-    return any(r[3] == gpu.MEMBRANE and abs(r[9] - seed) < 1e-4 for r in rows)
-
-
-def _flight_jump(v, clock, dt, land_u: float | None, child_scene=None):
-    """Step one zoom-in flight frame by frame at 1/60 s.  When ``land_u`` is
-    given, the child scene is delivered once the eased zoom progress reaches
-    it (the one smooth retarget arms there).  Returns (max_dlog, max_dcenter,
-    max_accel_log, max_accel_center, retarget_accel_log, retarget_accel_center,
-    retargeted)."""
+def _step_to_rest(v, clock, dt: float = 1.0 / 60.0, max_s: float = 3.5) -> float:
+    """Pump ticks at 60 Hz until the push-aside simulation settles; return elapsed seconds."""
     t0 = clock["now"]
-    prev = v._fit()
-    wx, wy = v._world_center()
-    max_dlog = max_dcenter = 0.0
-    max_alog = max_ac = 0.0
-    ret_alog = ret_ac = 0.0
-    prev_dl = None
-    prev_dxy = None
-    retargeted = False
-    retarget_step = None
-    delivered = land_u is None
-    step = 0
-    while v.zoom is not None and clock["now"] - t0 < CloudView.ZOOM_S + 2 * dt:
-        step += 1
+    while clock["now"] - t0 < max_s:
         clock["now"] += dt
-        if not delivered and v._zoom_u() >= land_u:
-            _deliver_scene(v, child_scene)
-            delivered = True
-        was_retargeted = v._zoom_target is not None
         v._tick()
-        if not was_retargeted and v._zoom_target is not None:
-            retargeted = True
-            retarget_step = step
-        if v.zoom is None:
-            break
-        s, ox, oy = v._fit()
-        ps, pox, poy = prev
-        dl = math.log(s) - math.log(ps)
-        dx = (ox + wx * s) - (pox + wx * ps)
-        dy = (oy + wy * s) - (poy + wy * ps)
-        dc = math.hypot(dx, dy)
-        max_dlog = max(max_dlog, abs(dl))
-        max_dcenter = max(max_dcenter, dc)
-        if prev_dl is not None:
-            alog = abs(dl - prev_dl)
-            ac = math.hypot(dx - prev_dxy[0], dy - prev_dxy[1])
-            max_alog = max(max_alog, alog)
-            max_ac = max(max_ac, ac)
-            if retarget_step is not None and step in (retarget_step, retarget_step + 1):
-                ret_alog = max(ret_alog, alog)
-                ret_ac = max(ret_ac, ac)
-        prev_dl = dl
-        prev_dxy = (dx, dy)
-        prev = (s, ox, oy)
-    return max_dlog, max_dcenter, max_alog, max_ac, ret_alog, ret_ac, retargeted
+        if not v._nav_busy():
+            return clock["now"] - t0
+    return clock["now"] - t0
 
 
-def _multi_sibling_retarget_view(qapp, tmp_path, monkeypatch, t0: float = 1000.0):
-    """Build a 5-folder root where zooming into ``parent_a`` sweeps scale by ~3x
-    (``goal0 != fit0``) AND retargeting onto ``parent_a``'s child scene shifts
-    the goal non-trivially (``goal1 != goal0`` by > 10 % scale and > 50 px)."""
-    root = tmp_path / "multi"
-    (root / "parent_a" / "big_sub").mkdir(parents=True)
-    (root / "parent_a" / "small_sub").mkdir(parents=True)
-    for i in range(4):
-        (root / f"sib{i}").mkdir(parents=True)
-        (root / f"sib{i}" / "f.bin").write_bytes(b"x" * 250_000)
-    (root / "parent_a" / "big_sub" / "huge.bin").write_bytes(b"a" * 83_000)
-    (root / "parent_a" / "small_sub" / "mid.bin").write_bytes(b"b" * 17_000)
-    db = str(tmp_path / "multi.sqlite")
-    scan(str(root), db).close()
+def _check_no_overlaps_and_on_screen(v, *, tol: float = 0.5) -> None:
+    """Assert every active and ring bubble is strictly inside viewport chrome and non-overlapping."""
+    s, ox, oy = v._fit()
+    w, h = v.width(), v.height()
+    top_min = v.HEAD
+    bot_max = h - v.FOOT
 
-    clock = {"now": t0}
-    monkeypatch.setattr(clouds.time, "monotonic", lambda: clock["now"])
+    active_pts = [(ox + c.x * s, oy + c.y * s, c.r * s, c.name) for c in v.clouds]
+    ring_pts = [(ox + rc.x * s, oy + rc.y * s, rc.r * s, rc.name) for rc in v._ring_clouds]
 
-    v = clouds.RasterCloudView(db)
-    for timer in v.findChildren(QTimer):
-        timer.stop()
-    v.resize(1600, 900)
-    v.loader.stop()
-    v.loader.join(timeout=10)
-    while not v.results.empty():
-        v.results.get_nowait()
-
-    with closing(sqlite3.connect(ro_uri(db), uri=True)) as con:
-        root_id = con.execute("SELECT id FROM entries WHERE path = ''").fetchone()[0]
-        pa_id = con.execute("SELECT id FROM entries WHERE path = 'parent_a'").fetchone()[0]
-        big_id = con.execute("SELECT id FROM entries WHERE path = 'parent_a/big_sub'").fetchone()[0]
-        small_id = con.execute("SELECT id FROM entries WHERE path = 'parent_a/small_sub'").fetchone()[0]
-
-        root_scene = read_folder(con, root_id, "multi", MAX_CLOUDS)
-        layout_clouds(root_scene.clouds, root_scene.row[4],
-                      1600 - 2 * CloudView.MARGIN,
-                      900 - CloudView.HEAD - CloudView.FOOT - CloudView.LABEL)
-        pa_cloud = next(c for c in root_scene.clouds if c.id == pa_id)
-        g_big = Group(big_id, "big_sub", "parent_a/big_sub", 83_000, 1)
-        g_small = Group(small_id, "small_sub", "parent_a/small_sub", 17_000, 1)
-        g_big.r = pa_cloud.r * math.sqrt(0.83 * 0.92)
-        g_small.r = pa_cloud.r * math.sqrt(0.17 * 0.92)
-        g_big.x, g_big.y = -g_small.r * 0.6, 0.0
-        g_small.x, g_small.y = g_big.x + g_big.r + g_small.r, 0.0
-        pa_cloud.groups = [g_big, g_small]
-        pa_cloud.loaded = True
-
-        child_scene = read_folder(con, pa_id, "multi", MAX_CLOUDS)
-        layout_clouds(child_scene.clouds, child_scene.row[4],
-                      1600 - 2 * CloudView.MARGIN,
-                      900 - CloudView.HEAD - CloudView.FOOT - CloudView.LABEL,
-                      lambda c: CloudMotion._bubble_of(pa_cloud, c))
-
-    v._install_folder(root_scene)
-    v.glow_t = t0
-    v.sim_t = t0
-    v._tick()
-    return v, clock, root_scene, child_scene, pa_id
-
-
-@pytest.mark.parametrize("land_u", [0.2, 0.5, 0.8])
-def test_retarget_flight_has_no_worse_camera_jump_than_plain(qapp, tmp_path, monkeypatch, land_u):
-    """(a) Camera continuity through the one smooth retarget: sampling _fit()
-    every 1/60 s on a non-degenerate retarget (goal1 != goal0), the retargeted
-    flight must stay within 1.5x the no-retarget flight's maximum frame jump
-    AND have no velocity kink at the retarget frame (the old kinked retarget
-    jumps 3.4x-9.2x base acceleration here)."""
-    v, clock, _root_scene, child_scene, pa_id = _multi_sibling_retarget_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        pa_cloud = next(c for c in v.clouds if c.id == pa_id)
-        focus = (pa_cloud.hx, pa_cloud.hy, pa_cloud.r)
-        goal0 = v._focus_goal(focus)
-        goal1 = v._zoom_goal(pa_cloud, pa_id, focus, child_scene.clouds)
-        # Guard against a vacuous retarget: goal0 and goal1 must genuinely differ.
-        assert abs(math.log(goal1[0] / goal0[0])) > 0.05
-
-        v.navigate(pa_id)
-        base_dlog, base_dcenter, base_alog, base_ac, _, _, base_retarget = _flight_jump(
-            v, clock, 1.0 / 60.0, None
+    for x, y, r, name in active_pts + ring_pts:
+        assert x - r >= -tol and x + r <= w + tol, f"{name} off-screen horizontally: x={x:.1f} r={r:.1f} w={w}"
+        assert y - r >= top_min - tol and y + r <= bot_max + tol, (
+            f"{name} outside chrome vertical bounds: y={y:.1f} r={r:.1f} [{top_min}, {bot_max}]"
         )
-        assert not base_retarget
-        assert base_dlog > 0.0 and base_dcenter > 0.0
-        # The baseline flight ended with its scene never arriving: drop the
-        # waiting navigation so a fresh flight can start on the same view.
-        v.zoom = None
-        v._pending_nav = None
-        v._zoom_target = None
-        clock["now"] += 10.0
-        v.navigate(pa_id)
-        dlog, dcenter, _alog, _ac, ret_alog, ret_ac, retargeted = _flight_jump(
-            v, clock, 1.0 / 60.0, land_u, child_scene
+
+    # Ring vs ring non-overlap
+    for i in range(len(ring_pts)):
+        ax, ay, ar, an = ring_pts[i]
+        for j in range(i + 1, len(ring_pts)):
+            bx, by, br, bn = ring_pts[j]
+            d = math.hypot(bx - ax, by - ay)
+            assert d >= ar + br - tol, f"ring overlap {an}/{bn}: d={d:.2f} < {ar + br:.2f}"
+
+    # Active vs ring non-overlap (must keep moat clearance)
+    for ax, ay, ar, an in active_pts:
+        for rx, ry, rr, rn in ring_pts:
+            d = math.hypot(rx - ax, ry - ay)
+            assert d >= ar + rr - tol, f"active/ring overlap {an}/{rn}: d={d:.2f} < {ar + rr:.2f}"
+
+
+def _cyclic_order(points: list[tuple[str, float, float]], cx: float, cy: float) -> list[str]:
+    ordered = sorted(points, key=lambda p: math.atan2(p[2] - cy, p[1] - cx))
+    return [p[0] for p in ordered]
+
+
+def _is_cyclic_rotation(a: list[str], b: list[str]) -> bool:
+    if len(a) != len(b):
+        return False
+    if not a:
+        return True
+    doubled = a + a
+    for i in range(len(a)):
+        if doubled[i:i + len(a)] == b:
+            return True
+    return False
+
+
+def test_old_zoom_code_is_deleted(qapp, tmp_path, monkeypatch):
+    """Hard constraint 2: old zoom/morph/retarget/arrive/fly code and attributes are gone."""
+    v, _clock, _ids, _scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
+    try:
+        for removed in (
+            "zoom", "morph", "_zoom_target", "_pending_nav", "scene_only",
+            "_fly_target", "_zoomout_after", "_focus_goal", "_zoom_goal",
+            "_retarget_zoom", "_zoom_u", "_scene_picture", "_arrive_in",
+            "_arrive_settle", "_zoom_membrane_k", "_blend", "_align", "_into_circle",
+            "ZOOM_S", "MORPH_S", "MORPH_WAIT_FIRST", "MORPH_WAIT_MAX_S",
+        ):
+            assert not hasattr(v, removed), f"legacy zoom symbol {removed!r} must be deleted"
+    finally:
+        v.close()
+
+
+def test_go_in_starts_push_immediately_and_settles_in_organic_loose_ring(qapp, tmp_path, monkeypatch):
+    """Going into a folder starts sibling push + opened-membrane dissolve at once
+    before child data arrives; once child data arrives, contents pour out,
+    siblings shrink and settle in a loose organic ring (cyclic order kept,
+    non-uniform spacing, fully opaque, 0 overlaps, on-screen, settles ~1.5 s)."""
+    v, clock, ids, scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
+    try:
+        s0, ox0, oy0 = v._fit()
+        alpha0 = next(c for c in v.clouds if c.id == ids["alpha"])
+        click_x, click_y = ox0 + alpha0.hx * s0, oy0 + alpha0.hy * s0
+        parent_sib_pts = [
+            (c.name, ox0 + c.hx * s0, oy0 + c.hy * s0, c.r * s0)
+            for c in v.clouds if c.id != ids["alpha"]
+        ]
+        expected_cycle = _cyclic_order([(n, x, y) for n, x, y, _ in parent_sib_pts], click_x, click_y)
+        parent_radii = {n: r for n, _, _, r in parent_sib_pts}
+
+        # Click into alpha: push-aside and dissolving shell start IMMEDIATELY (loader hasn't replied yet!)
+        v.navigate(ids["alpha"])
+        assert v._nav_pending is not None
+        assert v._nav_animating is True
+        assert len(v._ring_clouds) == 6
+        assert len(v._shells) == 1 and v._shells[0].mode == "dissolving"
+        assert v._shells[0].folder_id == ids["alpha"]
+
+        # Step 3 frames while child scene is still loading: siblings already move, stay fully opaque!
+        pos_start = {b.key: (b.x, b.y) for b in v._bodies if b.role == "ring"}
+        for _ in range(3):
+            clock["now"] += 1.0 / 60.0
+            v._tick()
+            for b in v._bodies:
+                if b.role == "ring":
+                    assert b.alpha == pytest.approx(1.0), "ring siblings must never fade out"
+        moved_before_delivery = any(
+            math.hypot(b.x - pos_start[b.key][0], b.y - pos_start[b.key][1]) > 0.1
+            for b in v._bodies if b.role == "ring"
         )
-        assert retargeted              # every landing u below 0.85 retargets
-        assert dlog <= 1.5 * base_dlog, f"log-scale jump {dlog:.5f} > 1.5x {base_dlog:.5f}"
-        assert dcenter <= 1.5 * base_dcenter, f"centre jump {dcenter:.3f} > 1.5x {base_dcenter:.3f}"
-        assert ret_alog <= 1.5 * base_alog, f"retarget log-scale kink {ret_alog:.5f} > 1.5x {base_alog:.5f}"
-        assert ret_ac <= 1.5 * base_ac, f"retarget centre kink {ret_ac:.3f} > 1.5x {base_ac:.3f}"
-    finally:
-        v.close()
+        assert moved_before_delivery, "push/ring motion must start before child data lands"
 
-
-def test_children_sit_at_home_from_the_first_frame(qapp, tmp_path, monkeypatch):
-    """(b) After the landing the whole child scene is installed at rest: every
-    child cloud is exactly at its home with zero velocity on the first frame
-    and stays there (no glide, no per-cloud motion)."""
-    v, clock, _root_scene, child_scene, _root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        dt = 1.0 / 60.0
-        t0 = clock["now"]
-        v.navigate(pa_id)
-        # Deliver early so the flight lands on the child's resting fit.
-        while v._zoom_u() < 0.2:
-            clock["now"] += dt
-        _deliver_scene(v, child_scene)
-        landed_at = None
-        frames_after_landing = 0
-        while landed_at is None or frames_after_landing < 90:
-            clock["now"] += dt
-            v._tick()
-            if v.zoom is None and v.folder_id == pa_id and landed_at is None:
-                landed_at = clock["now"]
-            if landed_at is not None:
-                for k in v.clouds:
-                    assert (k.x, k.y) == (k.hx, k.hy), \
-                        f"child {k.name} glides after landing: {(k.x, k.y)} != {(k.hx, k.hy)}"
-                    assert k.vx == 0.0 and k.vy == 0.0
-                frames_after_landing += 1
-        assert landed_at is not None
-        assert landed_at - t0 < CloudView.ZOOM_S + 0.1
-    finally:
-        v.close()
-
-
-@pytest.mark.parametrize("land_u", [0.2, 0.5, 0.8])
-def test_flight_end_camera_equals_child_fit(qapp, tmp_path, monkeypatch, land_u):
-    """(c) When the scene lands before u = 0.85, the flight ends exactly on the
-    child scene's resting fit: the seeded resting camera is the child's
-    ``_fit_all()`` and never corrects afterwards."""
-    v, clock, _root_scene, child_scene, _root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        dt = 1.0 / 60.0
-        v.navigate(pa_id)
-        while v._zoom_u() < land_u:
-            clock["now"] += dt
-        _deliver_scene(v, child_scene)
-        while v.zoom is not None:
-            clock["now"] += dt
-            v._tick()
-        assert v.folder_id == pa_id
-        fit_child = v._fit_all()
-        cam = v._fit()
-        assert abs(cam[0] - fit_child[0]) <= 1e-4 * fit_child[0]
-        assert abs(cam[1] - fit_child[1]) <= 0.5
-        assert abs(cam[2] - fit_child[2]) <= 0.5
-        # No second camera motion afterwards: the camera holds the child fit.
-        for _ in range(30):
-            clock["now"] += dt
-            v._tick()
-        assert v._fit() == fit_child
-    finally:
-        v.close()
-
-
-def test_late_scene_arrival_eases_smoothly_without_snap(qapp, tmp_path, monkeypatch):
-    """If the child scene arrives only after ZOOM_S, the zoom ends at rest on
-    the provisional target and the remaining correction eases smoothly via the
-    critically damped rest ease (zero snap, zero overshoot)."""
-    v, clock, _root_scene, child_scene, _root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        t0 = clock["now"]
-        v.navigate(pa_id)
-        # Zoom runs to completion while the loader has not delivered yet.
-        clock["now"] = t0 + CloudView.ZOOM_S + 0.01
+        # Now loader delivers alpha's child scene: contents pour out of alpha!
+        _deliver_scene(v, scenes[ids["alpha"]])
+        clock["now"] += 1.0 / 60.0
         v._tick()
-        assert v.zoom is not None and v._pending_nav is not None
-        cam_wait = v._fit()
-        # Camera rests still while waiting for the late scene.
-        clock["now"] += 0.2
-        v._tick()
-        assert v._fit() == cam_wait
+        assert v.folder_id == ids["alpha"]
+        assert v._nav_pending is None
+        assert len(v.clouds) >= 4
+        assert len(v._ring_clouds) == 6
 
-        # Scene finally arrives late.
-        _deliver_scene(v, child_scene)
-        v._tick()
-        assert v.folder_id == pa_id and v.zoom is None
-        fit_target = v._fit_all()
-        cam_switch = v._fit()
-        # The landing seeded the resting camera at the switch transform (the
-        # provisional goal the flight rested on), which differs from the child
-        # fit: the rest ease corrects it.
-        start_s = v._rest_cam[0]
-        assert abs(start_s - fit_target[0]) / fit_target[0] > 0.03
-        assert abs(cam_switch[0] - start_s) < 1e-6
-
-        # Smooth, monotonic critically damped glide to exact fit_target (zero overshoot).
-        prev_s = cam_switch[0]
-        direction = 1 if fit_target[0] > prev_s else -1
-        dt = 1.0 / 60.0
-        for _ in range(90):
-            clock["now"] += dt
+        # Track min sibling alpha and on-screen containment throughout motion
+        min_ring_alpha = 1.0
+        w, h = v.width(), v.height()
+        t_start = clock["now"]
+        while v._nav_busy() and clock["now"] - t_start < 3.0:
+            clock["now"] += 1.0 / 60.0
             v._tick()
-            cur_s = v._fit()[0]
-            assert (cur_s - prev_s) * direction >= -1e-9
-            assert (fit_target[0] - cur_s) * direction >= -1e-9
-            prev_s = cur_s
-        assert v._fit() == fit_target
+            for b in v._bodies:
+                if b.role == "ring":
+                    min_ring_alpha = min(min_ring_alpha, b.alpha)
+                    assert b.x - b.r >= 0.0 and b.x + b.r <= w
+                    assert b.y - b.r >= v.HEAD and b.y + b.r <= h - v.FOOT
+
+        settle_s = clock["now"] - t_start + 4.0 / 60.0
+        assert not v._nav_busy(), "simulation must settle cleanly"
+        assert 0.5 <= settle_s <= 2.2, f"expected ~1.5 s settle, got {settle_s:.2f} s"
+        assert min_ring_alpha == pytest.approx(1.0), "siblings must stay fully opaque"
+        assert len(v._shells) == 0
+        assert len(v._gathering_clouds) == 0
+
+        # Check settled geometry: 0 overlaps, strictly inside viewport chrome, shrunk below parent size
+        _check_no_overlaps_and_on_screen(v)
+        s1, ox1, oy1 = v._fit()
+        stage = v._active_stage
+        ring_pts = [(rc.name, ox1 + rc.x * s1, oy1 + rc.y * s1, rc.r * s1) for rc in v._ring_clouds]
+        for name, _x, _y, r_ring in ring_pts:
+            assert r_ring <= parent_radii[name] * 0.85 + 0.5, f"{name} did not shrink into band"
+
+        # Cyclic angular order around inner stage matches original angular order relative to clicked bubble
+        settled_cycle = _cyclic_order([(n, x, y) for n, x, y, _ in ring_pts], stage["cx"], stage["cy"])
+        assert _is_cyclic_rotation(expected_cycle, settled_cycle), (
+            f"cyclic angular order broken: {expected_cycle} vs {settled_cycle}"
+        )
+
+        # Organic loose band ("not a perfect circle"): angular gaps and radial offsets vary
+        angles = sorted(math.atan2(y - stage["cy"], x - stage["cx"]) for _, x, y, _ in ring_pts)
+        gaps = [angles[i + 1] - angles[i] for i in range(len(angles) - 1)]
+        gaps.append(angles[0] + math.tau - angles[-1])
+        assert max(gaps) - min(gaps) > 0.08, "ring angular spacing should be organic, not uniform"
     finally:
         v.close()
 
 
-def test_way_back_reverse_flight_from_the_mapped_child_camera(qapp, tmp_path, monkeypatch):
-    """The way back is the generic zoom-out: navigate grabs the picture while
-    the camera rests and waits for the parent scene - nothing moves while it
-    loads.  When the scene lands one reverse flight starts from the camera
-    that maps the child fit into the parent (``inside``) and ends on the
-    parent's ``_fit_all()``; its per-frame log-scale / centre jumps stay within
-    the zoom-in flight's own maximum (same 1/60 s sampling), and no camera
-    correction follows the flight."""
-    v, clock, root_scene, child_scene, root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
+def test_only_opened_membrane_dissolves_in_backdrop_rows(qapp, tmp_path, monkeypatch):
+    """Only the opened bubble's membrane dissolves via _shells; ring siblings keep full opacity."""
+    v, clock, ids, scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
     try:
-        dt = 1.0 / 60.0
-        wx, wy = v._world_center()
-
-        # Zoom in, the child scene landing mid-flight (the one smooth retarget);
-        # the flight's own per-frame jumps are the budget for the way back.
-        v.navigate(pa_id)
-        dlog_in, dcenter_in, *_rest, retargeted = _flight_jump(v, clock, dt, 0.5, child_scene)
-        assert retargeted
-        assert dlog_in > 0.0 and dcenter_in > 0.0
-        assert v.folder_id == pa_id and v.zoom is None
-
-        # The landing picture waits for the child's first delivery; with the
-        # loader stopped the safety cap starts the fade, MORPH_S later it is
-        # over: the child scene rests at its fit.
-        clock["now"] += CloudView.MORPH_WAIT_MAX_S + 0.01
-        v._tick()
-        clock["now"] += CloudView.MORPH_S + 0.01
-        v._tick()
-        assert v.morph is None
-        fit_child = v._fit()
-        kids = list(v.clouds)
-
-        # Way back: the navigation waits for the parent scene; while it loads
-        # nothing moves - the child scene rests as is.
-        v.go_back()
-        assert v.zoom is None and v.morph is None
-        assert v._pending_nav is not None and v._pending_nav[0] == "zoomout"
-        cam_wait = v._fit()
-        for _ in range(30):
-            clock["now"] += dt
-            v._tick()
-            assert v._fit() == cam_wait
-            for k in v.clouds:
-                assert (k.x, k.y) == (k.hx, k.hy)
-
-        # The parent scene lands under the static camera: the reverse flight
-        # starts from the camera that maps the child fit into the parent.
-        _deliver_scene(v, root_scene)
-        v._tick()
-        assert v.folder_id == root_id and v.zoom is not None and v.zoom[2] == -1
-        inside = v.zoom[3]
-        rev_start = v._fit()
-        assert abs(rev_start[0] - inside[0]) <= 1e-9 * inside[0]
-        assert abs(rev_start[1] - inside[1]) < 1e-3
-        assert abs(rev_start[2] - inside[2]) < 1e-3
-        a, bx, by = CloudMotion._align(next(c for c in v.clouds if c.id == pa_id), kids)
-        mapped = (fit_child[0] / a, fit_child[1] - fit_child[0] * bx / a,
-                  fit_child[2] - fit_child[0] * by / a)
-        assert abs(inside[0] - mapped[0]) <= 1e-6 * mapped[0]
-        assert abs(inside[1] - mapped[1]) < 0.5
-        assert abs(inside[2] - mapped[2]) < 0.5
-        assert v.morph is not None               # the picture morph rides the flight
-
-        # The reverse flight frame by frame at the 118a sampling.
-        t_rev = clock["now"]
-        prev = rev_start
-        max_dlog = max_dcenter = 0.0
-        while v.zoom is not None and clock["now"] - t_rev < CloudView.ZOOM_S + 2 * dt:
-            clock["now"] += dt
-            v._tick()
-            if v.zoom is None:
-                break
-            s, ox, oy = v._fit()
-            ps, pox, poy = prev
-            max_dlog = max(max_dlog, abs(math.log(s) - math.log(ps)))
-            max_dcenter = max(max_dcenter, math.hypot(ox + wx * s - (pox + wx * ps),
-                                                      oy + wy * s - (poy + wy * ps)))
-            prev = (s, ox, oy)
-        assert max_dlog <= dlog_in, f"reverse log-scale jump {max_dlog:.5f} > zoom-in {dlog_in:.5f}"
-        assert max_dcenter <= dcenter_in, f"reverse centre jump {max_dcenter:.3f} > zoom-in {dcenter_in:.3f}"
-
-        # Ends on the parent's fit and nothing moves afterwards.
-        assert v.zoom is None
-        fit_root = v._fit_all()
-        assert v._fit() == fit_root
-        for _ in range(30):
-            clock["now"] += dt
-            v._tick()
-        assert v._fit() == fit_root
-    finally:
-        v.close()
-
-
-# --------------------------------------------------------------------------- #
-# Task 107b: the zoomed cloud's outer membrane dissolves during the zoom       #
-# --------------------------------------------------------------------------- #
-
-
-def test_zoom_membrane_row_dissolves_while_bubbles_stay(qapp, tmp_path, monkeypatch):
-    """The zoomed cloud's membrane row follows k = 1 - smoothstep((u - 0.45) / 0.5):
-    unchanged at u = 0.3, strictly between at u = 0.7, absent at u = 0.97 - while
-    its subfolder bubble rows are present with unchanged alpha at all three."""
-    v, clock, _root_scene, _child_scene, _root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        pa_cloud = next(c for c in v.clouds if c.id == pa_id)
-        ci = v.clouds.index(pa_cloud)
-        cam = v._fit()
-        base = v._backdrop_rows(*cam)
-        base_mem = _membrane_row(base, pa_cloud.path)
-        group_alphas = {g.path: _membrane_row(base, g.path)[7] for g in pa_cloud.groups}
-
-        t0 = clock["now"]
-        v.zoom = (t0, ci, 1, None, pa_id, None)
-
-        # u = 0.30: before the fade onset - the membrane row is unchanged, the
-        # bubble rows keep their alpha.
-        clock["now"] = t0 + 0.39 * CloudView.ZOOM_S
-        rows = v._backdrop_rows(*cam)
-        assert 0.25 < v._zoom_u() < 0.35
-        assert _membrane_row(rows, pa_cloud.path)[7] == base_mem[7]
-        for g in pa_cloud.groups:
-            assert _membrane_row(rows, g.path)[7] == group_alphas[g.path]
-
-        # u = 0.70: mid-fade - the row alpha is strictly between 0 and the base
-        # and matches the formula at the actual u.
-        clock["now"] = t0 + 0.61 * CloudView.ZOOM_S
-        rows = v._backdrop_rows(*cam)
-        u = v._zoom_u()
-        assert 0.65 < u < 0.75
-        alpha = _membrane_row(rows, pa_cloud.path)[7]
-        assert 0.01 < alpha < base_mem[7]
-        k = 1.0 - CloudMotion._smooth(min(1.0, max(0.0, (u - 0.45) / 0.5)))
-        assert abs(alpha - base_mem[7] * k) < 1e-6
-        for g in pa_cloud.groups:
-            assert _membrane_row(rows, g.path)[7] == group_alphas[g.path]
-
-        # u = 0.97: past the fade end - the membrane row is gone entirely, the
-        # bubble rows are still there with their unchanged alpha.
-        clock["now"] = t0 + 0.845 * CloudView.ZOOM_S
-        rows = v._backdrop_rows(*cam)
-        assert v._zoom_u() > 0.95
-        assert not _has_membrane_row(rows, pa_cloud.path)
-        for g in pa_cloud.groups:
-            assert _membrane_row(rows, g.path)[7] == group_alphas[g.path]
-    finally:
-        v.close()
-
-
-def test_zoom_membrane_fade_leaves_other_clouds_untouched(qapp, tmp_path, monkeypatch):
-    """Every row that is not the zoomed cloud's membrane is identical with and
-    without the zoom factor (same geometry, same alpha, same order)."""
-    v, clock, _root_scene, _child_scene, _root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        pa_cloud = next(c for c in v.clouds if c.id == pa_id)
-        ci = v.clouds.index(pa_cloud)
-        cam = v._fit()
-        base = v._backdrop_rows(*cam)
-        seed = gpu.membrane_seed(pa_cloud.path)
-
-        def others(rows):
-            return [tuple(r) for r in rows
-                    if not (r[3] == gpu.MEMBRANE and abs(r[9] - seed) < 1e-4)]
-
-        t0 = clock["now"]
-        v.zoom = (t0, ci, 1, None, pa_id, None)
-        clock["now"] = t0 + 0.61 * CloudView.ZOOM_S      # mid-fade: k between 0 and 1
-        assert 0.01 < v._zoom_membrane_k() < 0.99
-        assert others(v._backdrop_rows(*cam)) == others(base)
-    finally:
-        v.close()
-
-
-def test_zoom_out_membrane_mirror(qapp, tmp_path, monkeypatch):
-    """The way-back zoom retraces the fade: the membrane row is absent at the
-    start of the zoom-out (u = 1), between mid-way (u = 0.7) and back at full
-    alpha at the end (u = 0)."""
-    v, clock, _root_scene, _child_scene, root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        pa_cloud = next(c for c in v.clouds if c.id == pa_id)
-        ci = v.clouds.index(pa_cloud)
-        cam = v._fit()
-        base_mem = _membrane_row(v._backdrop_rows(*cam), pa_cloud.path)
-
-        t0 = clock["now"]
-        v.zoom = (t0, ci, -1, (1.0, 0.0, 0.0), root_id, None)
-        # Start of the zoom-out: u = 1 - the membrane row is absent.
-        assert v._zoom_u() == 1.0
-        assert not _has_membrane_row(v._backdrop_rows(*cam), pa_cloud.path)
-        # Mirrors the zoom-in mid-fade: u = 0.7 -> the row is strictly between.
-        clock["now"] = t0 + 0.39 * CloudView.ZOOM_S
-        rows = v._backdrop_rows(*cam)
-        assert 0.65 < v._zoom_u() < 0.75
-        alpha = _membrane_row(rows, pa_cloud.path)[7]
-        assert 0.01 < alpha < base_mem[7]
-        # End of the zoom-out: u = 0 - the membrane row is back, unchanged.
-        clock["now"] = t0 + CloudView.ZOOM_S
-        rows = v._backdrop_rows(*cam)
-        assert v._zoom_u() == 0.0
-        assert _membrane_row(rows, pa_cloud.path)[7] == base_mem[7]
-    finally:
-        v.close()
-
-
-def test_no_retarget_at_or_after_085_uses_rest_ease(qapp, tmp_path, monkeypatch):
-    """A scene landing at u >= 0.85 must not retarget the flight; it finishes on
-    the provisional goal and the resting ease performs the one correction."""
-    v, clock, _root_scene, child_scene, _root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        dt = 1.0 / 60.0
-        v.navigate(pa_id)
-        while v._zoom_u() < 0.88:
-            clock["now"] += dt
-        _deliver_scene(v, child_scene)
-        v._tick()
-        assert v._zoom_target is None, "u >= 0.85 must not arm a retarget"
-        while v.zoom is not None:
-            clock["now"] += dt
-            v._tick()
-        assert v.folder_id == pa_id
-        fit_child = v._fit_all()
-        assert abs(v._fit()[0] - fit_child[0]) / fit_child[0] > 0.03
-        for _ in range(90):
-            clock["now"] += dt
-            v._tick()
-        assert v._fit() == fit_child
-    finally:
-        v.close()
-
-
-def test_resize_mid_retarget_flight_drops_target_and_lands(qapp, tmp_path, monkeypatch):
-    """Resizing during a retargeted flight drops the stale-size retarget cleanly
-    and lands on the new viewport's child fit."""
-    v, clock, _root_scene, child_scene, _root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        dt = 1.0 / 60.0
-        v.navigate(pa_id)
-        while v._zoom_u() < 0.3:
-            clock["now"] += dt
-        _deliver_scene(v, child_scene)
-        v._tick()
-        assert v._zoom_target is not None
-        v.resize(1200, 700)
-        v._fit()
-        assert v._zoom_target is None
-        while v.zoom is not None:
-            clock["now"] += dt
-            v._tick()
-        assert v.folder_id == pa_id
-        for _ in range(90):
-            clock["now"] += dt
-            v._tick()
-        assert v._fit() == v._fit_all()
-    finally:
-        v.close()
-
-
-def test_pending_zoomout_blocks_concurrent_nav_and_failure_restores_history(qapp, tmp_path, monkeypatch):
-    """While a zoom-out waits for its parent scene (_pending_nav active), concurrent
-    navigate/go_back/go_forward calls are blocked; a scene failure unwinds it and
-    restores the saved history stacks."""
-    v, clock, _root_scene, child_scene, root_id, pa_id, big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        dt = 1.0 / 60.0
-        v.navigate(pa_id)
-        _deliver_scene(v, child_scene)
-        while v.zoom is not None:
-            clock["now"] += dt
-            v._tick()
-        clock["now"] += CloudView.MORPH_WAIT_MAX_S + CloudView.MORPH_S + 0.1
-        v._tick()
-        assert v.folder_id == pa_id and v.back_stack == [root_id] and v.fwd_stack == []
-
-        v.go_back()
-        assert v._pending_nav is not None and v._pending_nav[0] == "zoomout"
-        assert v.zoom is None
-        seq0 = v._scene_seq
-
-        # Concurrent navigation attempts must be ignored while the zoom-out waits.
-        v.go_back()
-        v.go_forward()
-        v.navigate(big_id)
-        assert v.zoom is None
-        assert v._scene_seq == seq0
-        assert v.back_stack == [] and v.fwd_stack == [pa_id]
-
-        # A scene failure unwinds the pending zoom-out and restores history.
-        v.loader.scene_out.put((seq0, RuntimeError("db error")))
-        v._tick()
-        assert v._pending_nav is None and v.zoom is None
-        assert v.back_stack == [root_id] and v.fwd_stack == []
-    finally:
-        v.close()
-
-
-def test_group_labels_still_fade_with_arrival(qapp, tmp_path, monkeypatch):
-    """Deleting self.bubbled must not disable group-label arrival fade-in."""
-    from PySide6.QtGui import QImage, QPainter
-
-    v, clock, _root_scene, _child_scene, _root_id, pa_id, _big_id = _synthetic_two_level_view(
-        qapp, tmp_path, monkeypatch
-    )
-    try:
-        assert not hasattr(v, "bubbled")
-        pa = next(c for c in v.clouds if c.id == pa_id)
-        pa.groups[0].name = "BigSub"
-        pa.loaded_t = clock["now"]
-        v.show_subfolders = True
+        v.navigate(ids["alpha"])
         s, ox, oy = v._fit()
-        img = QImage(1600, 900, QImage.Format_ARGB32_Premultiplied)
-        img.fill(0)
-        drawn = []
-        orig_blit = v._blit_glyph
-        monkeypatch.setattr(v, "_blit_glyph", lambda qp, pt, g: (drawn.append(qp.opacity()), orig_blit(qp, pt, g)))
-        qp = QPainter(img)
-        try:
-            v._paint_group_labels(qp, s, ox, oy)
-            assert drawn == [], "at loaded_t == now (_arrival == 0) group labels must stay hidden"
-            clock["now"] += CloudView.FILES_IN_S
-            v._paint_group_labels(qp, s, ox, oy)
-            assert drawn, "after FILES_IN_S group labels must fade in"
-        finally:
-            qp.end()
+        rows_start = v._backdrop_rows(s, ox, oy)
+        alpha_seed = gpu.membrane_seed("alpha")
+        beta_seed = gpu.membrane_seed("beta")
+
+        alpha_rows_0 = [r for r in rows_start if r[3] == gpu.MEMBRANE and abs(r[9] - alpha_seed) < 1e-4]
+        beta_rows_0 = [r for r in rows_start if r[3] == gpu.MEMBRANE and abs(r[9] - beta_seed) < 1e-4]
+        assert len(alpha_rows_0) == 1, "dissolving shell carries the opened folder's membrane"
+        assert len(beta_rows_0) == 1
+        alpha_a0 = alpha_rows_0[0][7]
+        beta_a0 = beta_rows_0[0][7]
+
+        # Advance 0.35 s: dissolving shell fades down while beta's membrane alpha stays constant!
+        _deliver_scene(v, scenes[ids["alpha"]])
+        for _ in range(21):
+            clock["now"] += 1.0 / 60.0
+            v._tick()
+        s2, ox2, oy2 = v._fit()
+        rows_mid = v._backdrop_rows(s2, ox2, oy2)
+        alpha_rows_1 = [r for r in rows_mid if r[3] == gpu.MEMBRANE and abs(r[9] - alpha_seed) < 1e-4]
+        beta_rows_1 = [r for r in rows_mid if r[3] == gpu.MEMBRANE and abs(r[9] - beta_seed) < 1e-4]
+        assert len(beta_rows_1) == 1
+        assert beta_rows_1[0][7] == pytest.approx(beta_a0, abs=1e-4), "sibling membrane must not dissolve"
+        if alpha_rows_1:
+            assert alpha_rows_1[0][7] < alpha_a0 * 0.5, "opened membrane must dissolve"
+    finally:
+        v.close()
+
+
+def test_ring_sibling_hover_and_click_switches_in_place(qapp, tmp_path, monkeypatch):
+    """Ring siblings stay hoverable (hover_ring + tooltip/info) and clickable via mousePressEvent;
+    clicking beta in the ring pours beta's contents out and moves alpha into the ring."""
+    v, clock, ids, scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
+    try:
+        v.navigate(ids["alpha"])
+        _deliver_scene(v, scenes[ids["alpha"]])
+        _step_to_rest(v, clock)
+        assert v.folder_id == ids["alpha"]
+
+        # Hover beta in the loose ring
+        s, ox, oy = v._fit()
+        beta_ri = next(i for i, rc in enumerate(v._ring_clouds) if rc.id == ids["beta"])
+        beta_rc = v._ring_clouds[beta_ri]
+        bx, by = ox + beta_rc.x * s, oy + beta_rc.y * s
+        v.mouse = (bx, by)
+        v._update_hover()
+        assert v.hover_cloud == -1
+        assert v.hover_ring == beta_ri
+        tip = v._tip_layout()
+        assert tip is not None and tip[1] == "beta"
+        info = v._info_layout()
+        assert info is not None and info[1][0] == "beta"
+
+        # Left-click beta directly via mousePressEvent!
+        ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress, QPointF(bx, by), QPointF(bx, by),
+            Qt.LeftButton, Qt.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        v.mousePressEvent(ev)
+        assert v._nav_pending is not None and v._nav_pending["kind"] == "ring_switch"
+        assert v._nav_pending["target"] == ids["beta"]
+        # Alpha is now coalescing back into a ring bubble while its children gather
+        assert any(rc.id == ids["alpha"] for rc in v._ring_clouds)
+        assert len(v._gathering_clouds) > 0
+
+        _deliver_scene(v, scenes[ids["beta"]])
+        settle_s = _step_to_rest(v, clock)
+        assert not v._nav_busy()
+        assert settle_s <= 2.2
+        assert v.folder_id == ids["beta"]
+        assert any(rc.id == ids["alpha"] for rc in v._ring_clouds)
+        assert not any(rc.id == ids["beta"] for rc in v._ring_clouds)
+        _check_no_overlaps_and_on_screen(v)
+    finally:
+        v.close()
+
+
+def test_go_out_reverses_to_exact_parent_layout_and_depth2_restores_ring(qapp, tmp_path, monkeypatch):
+    """Depth 0 -> 1 -> 2 -> 1 -> 0: descending retires ancestor ring cleanly; going out
+    restores the parent's ring at depth 1 and returns every root bubble to its exact
+    parent layout position at depth 0 with 0 overlaps."""
+    v, clock, ids, scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
+    try:
+        s0, ox0, oy0 = v._fit()
+        root_positions = {c.id: (ox0 + c.hx * s0, oy0 + c.hy * s0, c.r * s0) for c in v.clouds}
+
+        # Depth 0 -> 1 (alpha)
+        v.navigate(ids["alpha"])
+        _deliver_scene(v, scenes[ids["alpha"]])
+        _step_to_rest(v, clock)
+        assert not v._nav_busy()
+        assert v.folder_id == ids["alpha"] and len(v._ring_clouds) == 6
+
+        # Depth 1 -> 2 (alpha/a1)
+        v.navigate(ids["alpha/a1"])
+        _deliver_scene(v, scenes[ids["alpha/a1"]])
+        _step_to_rest(v, clock)
+        assert not v._nav_busy()
+        assert v.folder_id == ids["alpha/a1"]
+        assert len(v._ring_clouds) >= 3  # a2, a3, a4 (+ loose if any)
+        _check_no_overlaps_and_on_screen(v)
+
+        # Depth 2 -> 1 (go out to alpha): alpha's 6 root siblings bloom back into the outer ring!
+        v.go_up()
+        _deliver_scene(v, scenes[ids["alpha"]])
+        _step_to_rest(v, clock)
+        assert not v._nav_busy()
+        assert v.folder_id == ids["alpha"]
+        assert len(v._ring_clouds) == 6
+        _check_no_overlaps_and_on_screen(v)
+
+        # Depth 1 -> 0 (go out to root): exact reverse return, no ring clouds at root!
+        v.go_up()
+        _deliver_scene(v, scenes[ids[""]])
+        _step_to_rest(v, clock)
+        assert not v._nav_busy()
+        assert v.folder_id == ids[""]
+        assert v._ring_clouds == []
+        assert v._gathering_clouds == []
+        assert v._shells == []
+        _check_no_overlaps_and_on_screen(v)
+        s_end, ox_end, oy_end = v._fit()
+        for c in v.clouds:
+            ex, ey, er = root_positions[c.id]
+            assert math.hypot((ox_end + c.x * s_end) - ex, (oy_end + c.y * s_end) - ey) < 0.5
+            assert abs(c.r * s_end - er) < 0.5
+    finally:
+        v.close()
+
+
+def test_mid_flight_interrupts_keep_position_and_velocity_zero_snap(qapp, tmp_path, monkeypatch):
+    """Interrupting go-in with go-out AND interrupting go-out with re-entering reclaims
+    live bodies with 0.0 px position jump and 0.0 px/s velocity jump."""
+    v, clock, ids, scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
+    try:
+        # 1. Start go-in to alpha, deliver scene, advance 180 ms mid-flight
+        v.navigate(ids["alpha"])
+        _deliver_scene(v, scenes[ids["alpha"]])
+        for _ in range(11):
+            clock["now"] += 1.0 / 60.0
+            v._tick()
+        assert v._nav_animating
+        beta_before = next(b for b in v._bodies if b.key == ("id", ids["beta"]))
+        bx0, by0, bvx0, bvy0 = beta_before.x, beta_before.y, beta_before.vx, beta_before.vy
+        assert math.hypot(bvx0, bvy0) > 5.0, "beta must have non-trivial velocity mid-flight"
+
+        # Interrupt go-in with go_up(): beta is reclaimed with exact position & velocity!
+        v.go_up()
+        beta_after = next(b for b in v._bodies if b.key == ("id", ids["beta"]))
+        assert math.hypot(beta_after.x - bx0, beta_after.y - by0) == pytest.approx(0.0, abs=1e-9)
+        assert math.hypot(beta_after.vx - bvx0, beta_after.vy - bvy0) == pytest.approx(0.0, abs=1e-9)
+
+        # Deliver root scene and advance 150 ms while alpha's children are still gathering
+        _deliver_scene(v, scenes[ids[""]])
+        for _ in range(9):
+            clock["now"] += 1.0 / 60.0
+            v._tick()
+        a1_gather = next((b for b in v._bodies if b.key == ("id", ids["alpha/a1"])), None)
+        assert a1_gather is not None and a1_gather.role == "gathering"
+        gx0, gy0, gvx0, gvy0 = a1_gather.x, a1_gather.y, a1_gather.vx, a1_gather.vy
+
+        # Interrupt go-out by re-clicking alpha: a1 is reclaimed with exact pos & velocity!
+        v.navigate(ids["alpha"])
+        _deliver_scene(v, scenes[ids["alpha"]])
+        v._tick()
+        a1_reclaimed = next(b for b in v._bodies if b.key == ("id", ids["alpha/a1"]))
+        assert a1_reclaimed.role == "active"
+        assert math.hypot(a1_reclaimed.x - gx0, a1_reclaimed.y - gy0) == pytest.approx(0.0, abs=1e-9)
+        assert math.hypot(a1_reclaimed.vx - gvx0, a1_reclaimed.vy - gvy0) == pytest.approx(0.0, abs=1e-9)
+
+        _step_to_rest(v, clock)
+        assert v.folder_id == ids["alpha"]
+        _check_no_overlaps_and_on_screen(v)
+    finally:
+        v.close()
+
+
+def test_scene_load_failure_unwinds_and_restores_history_and_clouds(qapp, tmp_path, monkeypatch):
+    """If the loader reports a scene build failure mid-navigation, history stacks and
+    the previous folder's clouds are restored cleanly and settle back to rest."""
+    v, clock, ids, scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
+    try:
+        root_ids = {c.id for c in v.clouds}
+        v.navigate(ids["alpha"])
+        seq = v._scene_seq
+        assert seq > 0 and v.back_stack == [ids[""]]
+
+        v.loader.scene_out.put((seq, RuntimeError("db error")))
+        v._tick()
+        assert v._nav_pending is None
+        assert v.folder_id == ids[""]
+        assert v.back_stack == [] and v.fwd_stack == []
+        assert {c.id for c in v.clouds} == root_ids
+        assert v.toast is not None
+
+        _step_to_rest(v, clock)
+        assert v._ring_clouds == []
+        _check_no_overlaps_and_on_screen(v)
+    finally:
+        v.close()
+
+
+def test_resize_in_ring_recomputes_stage_with_zero_overlaps(qapp, tmp_path, monkeypatch):
+    """Resizing the viewport while inside a folder smoothly updates active and ring
+    targets so nothing overlaps or leaves the new viewport bounds."""
+    v, clock, ids, scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
+    try:
+        v.navigate(ids["alpha"])
+        _deliver_scene(v, scenes[ids["alpha"]])
+        _step_to_rest(v, clock)
+        _check_no_overlaps_and_on_screen(v)
+
+        v.resize(1100, 720)
+        clock["now"] += 1.0 / 60.0
+        v._tick()
+        assert v._nav_animating
+        _step_to_rest(v, clock)
+        _check_no_overlaps_and_on_screen(v)
+    finally:
+        v.close()
+
+
+def test_area_proportional_mass_and_dense_ring_layout():
+    """Mass grows monotonically with radius (bounded for giants), and compute_ring_targets
+    handles dense 120-sibling rings with 0 overlaps and strict viewport containment."""
+    assert compute_mass(10.0) < compute_mass(40.0) < compute_mass(110.0) < compute_mass(260.0)
+    assert compute_mass(500.0) < 2.3  # bounded so giants still settle within ~1.5 s
+
+    stage = compute_stage_box(1440, 900, has_ring=True)
+    specs = [
+        (("id", i), f"d:{i}", True, float(120 - (i % 80)),
+         720.0 + 300.0 * math.cos(i * 0.13), 450.0 + 200.0 * math.sin(i * 0.13), 36.0)
+        for i in range(120)
+    ]
+    targets = compute_ring_targets(specs, 720.0, 450.0, stage)
+    assert len(targets) == 120
+    pts = list(targets.values())
+    for x, y, r, _phi in pts:
+        assert x - r >= stage["bound_left"] + RING_EDGE_PAD - 0.5
+        assert x + r <= stage["bound_right"] - RING_EDGE_PAD + 0.5
+        assert y - r >= stage["bound_top"] + RING_EDGE_PAD - 0.5
+        assert y + r <= stage["bound_bottom"] - RING_EDGE_PAD + 0.5
+        e_rx = stage["inner_rx"] + RING_MOAT_GAP + r
+        e_ry = stage["inner_ry"] + RING_MOAT_GAP + r
+        assert math.hypot((x - stage["cx"]) / e_rx, (y - stage["cy"]) / e_ry) >= 0.99
+    for i in range(len(pts)):
+        ax, ay, ar, _ = pts[i]
+        for j in range(i + 1, len(pts)):
+            bx, by, br, _ = pts[j]
+            assert math.hypot(bx - ax, by - ay) >= ar + br - 0.1
+
+
+def test_pending_nav_clears_stale_duplicate_links_before_paint(qapp, tmp_path, monkeypatch):
+    """Starting go-in or ring-click clears stale duplicate links immediately so painting
+    while waiting for the loader scene never indexes out of range."""
+    v, clock, ids, scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
+    try:
+        # Fabricate a duplicate link pointing at high cloud indices (0, len-1)
+        v.links = [(0, 0, len(v.clouds) - 1, 0, 10_000_000)]
+        v.navigate(ids["alpha"])
+        assert v.links == [] and v.hover_link == -1
+        v.grab()  # must paint cleanly while self.clouds holds only [clicked]
+
+        _deliver_scene(v, scenes[ids["alpha"]])
+        _step_to_rest(v, clock)
+        assert not v._nav_busy()
+
+        # Fabricate a duplicate link inside alpha, then click beta in the ring
+        v.links = [(0, 0, len(v.clouds) - 1, 0, 10_000_000)]
+        v.navigate(ids["beta"])
+        assert v.links == [] and v.hover_link == -1
+        v.grab()  # must paint cleanly while self.clouds is []
+    finally:
+        v.close()
+
+
+def test_grown_active_clouds_separate_and_settle_cleanly(qapp, tmp_path, monkeypatch):
+    """When a loader delivery grows a cloud's hull past its initial pack radius mid-flight,
+    active homes re-separate so pairwise repulsion stays zero at rest and the sim settles."""
+    v, clock, ids, scenes = _build_multi_level_view(qapp, tmp_path, monkeypatch)
+    try:
+        v.navigate(ids["alpha"])
+        _deliver_scene(v, scenes[ids["alpha"]])
+        clock["now"] += 1.0 / 60.0
+        v._tick()
+        assert v._nav_animating
+
+        # Simulate a delivery doubling cloud 0's hull (as happens on real D:\ -> Coding)
+        from duplitree.ui.cloud_loader import Dot
+        big = v.clouds[0]
+        big_hull = big.pack * 2.2
+        v.results.put((v.loader.gen, 0, [Dot("huge.bin", "alpha/a1/huge.bin", 50_000, 0, r=big_hull * 0.5)],
+                       big_hull, []))
+        clock["now"] += 1.0 / 60.0
+        v._tick()
+
+        _step_to_rest(v, clock, max_s=3.5)
+        assert not v._nav_busy(), "grown active cloud must separate and settle cleanly"
+        _check_no_overlaps_and_on_screen(v)
+        s, ox, oy = v._fit()
+        for i in range(len(v.clouds)):
+            a = v.clouds[i]
+            for j in range(i + 1, len(v.clouds)):
+                b = v.clouds[j]
+                d = math.hypot((a.x - b.x) * s, (a.y - b.y) * s)
+                assert d >= (a.r + b.r) * s - 0.5, f"active overlap {a.name}/{b.name}"
     finally:
         v.close()

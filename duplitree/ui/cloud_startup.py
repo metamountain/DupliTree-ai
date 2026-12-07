@@ -390,8 +390,7 @@ class CloudStartup:
         self.type_lookup = self.bar_pending = self.bar_pulse = None
         self._bar_keep = False
         self._scene_seq = 0
-        self._scene_in = None
-        self._pending_nav = None
+        self._clear_nav_state()
         if self.con is not None:
             self.con.close()
             self.con = None

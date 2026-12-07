@@ -568,3 +568,466 @@ def pack_colonies(items, gap: float) -> float:
         it.x -= ex
         it.y -= ey
     return er
+
+
+# --------------------------------------------------------------------------- #
+# Push-aside inner stage & loose organic sibling ring band (ported from 127U) #
+# --------------------------------------------------------------------------- #
+
+RING_MOAT_GAP = 14.0
+RING_EDGE_PAD = 14.0
+RING_TARGET_GAP = 2.4
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else hi if v > hi else v
+
+
+def _wrap_pi(a: float) -> float:
+    while a > math.pi:
+        a -= math.tau
+    while a < -math.pi:
+        a += math.tau
+    return a
+
+
+def _hash01(text: str, salt: int) -> float:
+    """Deterministic FNV-1a 32-bit hash mapped to [0, 1) (matches prototype)."""
+    h = (2166136261 ^ salt) & 0xFFFFFFFF
+    for ch in text:
+        h ^= ord(ch)
+        h = (h * 16777619) & 0xFFFFFFFF
+    h ^= h >> 13
+    h = (h * 1274126177) & 0xFFFFFFFF
+    h ^= h >> 16
+    return h / 4294967296.0
+
+
+def _ray_to_inset_rect(cx: float, cy: float, ux: float, uy: float,
+                       left: float, right: float, top: float, bottom: float) -> float:
+    best = float("inf")
+    if ux > 1e-8:
+        best = min(best, (right - cx) / ux)
+    elif ux < -1e-8:
+        best = min(best, (left - cx) / ux)
+    if uy > 1e-8:
+        best = min(best, (bottom - cy) / uy)
+    elif uy < -1e-8:
+        best = min(best, (top - cy) / uy)
+    return max(0.0, best) if math.isfinite(best) else 0.0
+
+
+def compute_stage_box(width: int, height: int, has_ring: bool,
+                      margin: float = 30.0, head: float = 78.0,
+                      foot: float = 112.0, label: float = 34.0) -> dict:
+    """Compute the active stage geometry inside the viewport chrome.
+
+    At root (``has_ring=False``), active clouds use the full viewport stage.
+    When opened into a folder (``has_ring=True``), active contents pack inside
+    an inner ellipse surrounded by a loose organic band for sibling bubbles,
+    strictly between ``head`` and ``height - foot``.
+    """
+    w_view = max(1, int(width))
+    h_view = max(1, int(height))
+    bound_left = 0.0
+    bound_right = float(w_view)
+    bound_top = float(head)
+    bound_bottom = max(bound_top + 120.0, float(h_view - foot))
+
+    if not has_ring:
+        w = max(100.0, float(w_view) - 2.0 * margin)
+        h = max(100.0, float(h_view) - head - foot - label)
+        cx = w_view * 0.5
+        cy = head + label + h * 0.5
+        return {
+            "left": margin,
+            "right": w_view - margin,
+            "top": head + label,
+            "bottom": h_view - foot,
+            "w": w,
+            "h": h,
+            "cx": cx,
+            "cy": cy,
+            "inner_rx": w * 0.5,
+            "inner_ry": h * 0.5,
+            "bound_left": bound_left,
+            "bound_right": bound_right,
+            "bound_top": bound_top,
+            "bound_bottom": bound_bottom,
+            "w_view": w_view,
+            "h_view": h_view,
+            "has_ring": False,
+        }
+
+    usable_w = max(160.0, float(w_view))
+    usable_h = max(120.0, bound_bottom - bound_top)
+    band_x = float(round(_clamp(usable_w * 0.118, min(86.0, usable_w * 0.18), 184.0)))
+    band_y = float(round(_clamp(usable_h * 0.138, min(72.0, usable_h * 0.22), 120.0)))
+    left = band_x
+    right = max(left + 100.0, w_view - band_x)
+    top = bound_top + band_y
+    bottom = max(top + 80.0, bound_bottom - band_y)
+    w = right - left
+    h = bottom - top
+    cx = (left + right) * 0.5
+    cy = (top + bottom) * 0.5
+    return {
+        "left": left,
+        "right": right,
+        "top": top,
+        "bottom": bottom,
+        "w": w,
+        "h": h,
+        "cx": cx,
+        "cy": cy,
+        "inner_rx": w * 0.5,
+        "inner_ry": h * 0.5,
+        "bound_left": bound_left,
+        "bound_right": bound_right,
+        "bound_top": bound_top,
+        "bound_bottom": bound_bottom,
+        "w_view": w_view,
+        "h_view": h_view,
+        "has_ring": True,
+    }
+
+
+def separate_cloud_homes(circles, gap: float, min_r: float = 0.0, max_iters: int = 80) -> bool:
+    """Resolve any pairwise home overlaps among grown clouds (area-weighted, zero overlap at rest).
+
+    Runs only on the active cloud list (<= MAX_CLOUDS) when a loader delivery grows
+    a cloud's hull past its initial pack radius. Returns True if any cloud moved.
+    """
+    n = len(circles)
+    if n < 2:
+        return False
+    rad = [max(getattr(c, "_base_r", c.r), min_r) for c in circles]
+    xs = [c.hx for c in circles]
+    ys = [c.hy for c in circles]
+    ws = [1.0 / max(r * r, 1e-6) for r in rad]
+    any_moved = False
+    for _ in range(max_iters):
+        moved = False
+        for i in range(n):
+            xi, yi, ri, wi = xs[i], ys[i], rad[i], ws[i]
+            for j in range(i + 1, n):
+                dx = xs[j] - xi
+                dy = ys[j] - yi
+                need = ri + rad[j] + gap
+                d2 = dx * dx + dy * dy
+                if d2 >= need * need:
+                    continue
+                d = math.sqrt(d2)
+                pen = need - d
+                if d > 1e-6:
+                    ux, uy = dx / d, dy / d
+                else:
+                    ang = i * 1.7 + j
+                    ux, uy = math.cos(ang), math.sin(ang)
+                wj = ws[j]
+                inv_w = 1.0 / (wi + wj)
+                xi -= ux * pen * (wi * inv_w)
+                yi -= uy * pen * (wi * inv_w)
+                xs[j] += ux * pen * (wj * inv_w)
+                ys[j] += uy * pen * (wj * inv_w)
+                moved = True
+                any_moved = True
+            xs[i], ys[i] = xi, yi
+        if not moved:
+            break
+    if any_moved:
+        for c, x, y in zip(circles, xs, ys):
+            c.hx, c.hy = x, y
+    return any_moved
+
+
+def fit_clouds_in_ellipse(circles, stage: dict) -> tuple[float, float, float]:
+    """Fit packed cloud homes strictly inside ``stage``'s inner ellipse.
+
+    Reads ``c.hx``, ``c.hy``, and ``getattr(c, '_base_r', c.r)`` (never the
+    live animated position/radius), so the resting transform stays invariant
+    while physics bodies pour out and settle.
+    """
+    cx, cy = stage["cx"], stage["cy"]
+    inner_rx, inner_ry = stage["inner_rx"], stage["inner_ry"]
+    if not circles:
+        return 1.0, cx, cy
+    if len(circles) == 1:
+        c = circles[0]
+        br = max(getattr(c, "_base_r", c.r), 1e-6)
+        s = (min(inner_rx, inner_ry) * 0.68) / br
+        return s, cx - c.hx * s, cy - c.hy * s
+
+    min_x = min(c.hx - getattr(c, "_base_r", c.r) for c in circles)
+    max_x = max(c.hx + getattr(c, "_base_r", c.r) for c in circles)
+    min_y = min(c.hy - getattr(c, "_base_r", c.r) for c in circles)
+    max_y = max(c.hy + getattr(c, "_base_r", c.r) for c in circles)
+    bb_w = max(1e-6, max_x - min_x)
+    bb_h = max(1e-6, max_y - min_y)
+    bb_cx = (min_x + max_x) * 0.5
+    bb_cy = (min_y + max_y) * 0.5
+
+    hi = min((stage["w"] * 0.98) / bb_w, (stage["h"] * 0.98) / bb_h)
+    lo = hi * 0.18
+    upper = hi
+    coords = [(c.hx - bb_cx, c.hy - bb_cy, getattr(c, "_base_r", c.r)) for c in circles]
+    for _ in range(16):
+        mid = (lo + upper) * 0.5
+        fits = True
+        for dx, dy, br in coords:
+            r_px = max(2.5, br * mid)
+            rx_eff = inner_rx - r_px
+            ry_eff = inner_ry - r_px
+            if rx_eff <= 2.0 or ry_eff <= 2.0:
+                fits = False
+                break
+            ux = (dx * mid) / rx_eff
+            uy = (dy * mid) / ry_eff
+            if ux * ux + uy * uy > 0.95:
+                fits = False
+                break
+        if fits:
+            lo = mid
+        else:
+            upper = mid
+    s = lo
+    return s, cx - bb_cx * s, cy - bb_cy * s
+
+
+def compute_ring_targets(sibling_specs: list[tuple],
+                         click_ref_x: float, click_ref_y: float,
+                         stage: dict) -> dict:
+    """Compute loose, organic ring-band targets around the opened contents.
+
+    Each entry in ``sibling_specs`` is ``(key, uid_str, is_dir, raw_r, ref_x, ref_y, parent_r)``.
+    Preserves cyclic angular order relative to ``(click_ref_x, click_ref_y)`` with
+    organic non-uniform angular spacing and radial jitter, guaranteed 0 overlaps
+    with the inner content ellipse + moat or with each other, strictly inside the
+    viewport chrome bounds.
+
+    Returns ``{key: (x, y, r, phi)}``.
+    """
+    out: dict = {}
+    n = len(sibling_specs)
+    if n == 0 or not stage or not stage.get("has_ring"):
+        return out
+
+    cx = stage["cx"]
+    cy = stage["cy"]
+    inner_rx = stage["inner_rx"]
+    inner_ry = stage["inner_ry"]
+    b_left = stage["bound_left"]
+    b_right = stage["bound_right"]
+    b_top = stage["bound_top"]
+    b_bottom = stage["bound_bottom"]
+
+    max_raw = max((s[3] for s in sibling_specs), default=1.0)
+    if max_raw <= 0.0:
+        max_raw = 1.0
+
+    count_scale = _clamp(math.sqrt(36.0 / max(1, n)), 0.36, 1.0)
+    margin_x = min(cx - b_left, b_right - cx) - inner_rx
+    margin_y = min(cy - b_top, b_bottom - cy) - inner_ry
+    narrow_band = max(24.0, min(margin_x, margin_y) - RING_EDGE_PAD - RING_MOAT_GAP)
+    max_ring_r = _clamp(narrow_band * 0.43 * count_scale, 11.0, 38.0)
+    min_dir_r = _clamp(10.0 * count_scale, 4.5, 11.0)
+    min_file_r = _clamp(5.5 * count_scale, 3.0, 6.5)
+
+    entries = []
+    for i, (key, uid_str, is_dir, raw_r, ref_x, ref_y, parent_r) in enumerate(sibling_specs):
+        norm = _clamp(raw_r / max_raw, 0.01, 1.0) ** 0.56
+        base_min = min_dir_r if is_dir else min_file_r
+        raw_ring_r = base_min + (max_ring_r - base_min) * norm
+        base_r = max(2.5, min(max(3.0, parent_r * 0.84), raw_ring_r))
+
+        dx = ref_x - click_ref_x
+        dy = ref_y - click_ref_y
+        if dx * dx + dy * dy < 1e-4:
+            dx = ref_x - cx
+            dy = ref_y - cy
+        if dx * dx + dy * dy > 1e-4:
+            raw_angle = math.atan2(dy, dx)
+        else:
+            raw_angle = (i * 2.399963229728653) % math.tau - math.pi
+
+        entries.append({
+            "key": key,
+            "uid": uid_str,
+            "base_r": base_r,
+            "r": base_r,
+            "raw_angle": raw_angle,
+            "phi": raw_angle,
+            "x": cx,
+            "y": cy,
+        })
+
+    entries.sort(key=lambda e: (e["raw_angle"], e["uid"]))
+
+    if n == 1:
+        entries[0]["phi"] = entries[0]["raw_angle"]
+    else:
+        base_arc_gap = 22.0 if n <= 32 else 5.0
+        weights = []
+        total_w = 0.0
+        for e in entries:
+            jitter_w = 0.70 + 0.60 * _hash01(e["uid"], 1)
+            w_i = (e["base_r"] * 2.0 + base_arc_gap) * jitter_w
+            weights.append(w_i)
+            total_w += w_i
+
+        u = []
+        acc = 0.0
+        for w_i in weights:
+            u.append(((acc + w_i * 0.5) / max(total_w, 1e-9)) * math.tau - math.pi)
+            acc += w_i
+
+        sum_sin = 0.0
+        sum_cos = 0.0
+        for i, e in enumerate(entries):
+            diff = e["raw_angle"] - u[i]
+            sum_sin += math.sin(diff)
+            sum_cos += math.cos(diff)
+        phi0 = math.atan2(sum_sin, sum_cos)
+        for i, e in enumerate(entries):
+            e["phi"] = u[i] + phi0
+
+        nudged = [0.0] * n
+        for i in range(n):
+            prev_idx = (i - 1) % n
+            next_idx = (i + 1) % n
+            gap_prev = entries[i]["phi"] - entries[prev_idx]["phi"]
+            if i == 0:
+                gap_prev += math.tau
+            gap_next = entries[next_idx]["phi"] - entries[i]["phi"]
+            if i == n - 1:
+                gap_next += math.tau
+            delta = _wrap_pi(entries[i]["raw_angle"] - entries[i]["phi"])
+            shift = _clamp(delta * 0.22, -gap_prev * 0.32, gap_next * 0.32)
+            nudged[i] = entries[i]["phi"] + shift
+        for i in range(n):
+            entries[i]["phi"] = nudged[i]
+
+    def place_initial(scale_mul: float) -> None:
+        half_w = min(cx - b_left, b_right - cx)
+        half_h = min(cy - b_top, b_bottom - cy)
+        for i, e in enumerate(entries):
+            r = max(2.5, e["base_r"] * scale_mul)
+            e["r"] = r
+            ux = math.cos(e["phi"])
+            uy = math.sin(e["phi"])
+
+            e_rx = inner_rx + RING_MOAT_GAP + r
+            e_ry = inner_ry + RING_MOAT_GAP + r
+            r_in = 1.0 / math.hypot(ux / e_rx, uy / e_ry)
+
+            r_out_rect = _ray_to_inset_rect(
+                cx, cy, ux, uy,
+                b_left + RING_EDGE_PAD + r, b_right - RING_EDGE_PAD - r,
+                b_top + RING_EDGE_PAD + r, b_bottom - RING_EDGE_PAD - r,
+            )
+            outer_ell_rx = max(e_rx + 4.0, (half_w - RING_EDGE_PAD - r) * 1.15)
+            outer_ell_ry = max(e_ry + 4.0, (half_h - RING_EDGE_PAD - r) * 1.15)
+            r_out_ell = 1.0 / math.hypot(ux / outer_ell_rx, uy / outer_ell_ry)
+            r_max = min(r_out_rect, r_out_ell)
+            r_min = min(r_in, r_max)
+
+            h_rad = _hash01(e["uid"], 2)
+            if n <= 36:
+                t_rad = _clamp(0.42 + (h_rad - 0.5) * 0.62, 0.08, 0.90)
+            else:
+                t_rad = _clamp(0.14 + (i % 3) * 0.31 + (h_rad - 0.5) * 0.22, 0.06, 0.92)
+            dist = r_min + max(0.0, r_max - r_min) * t_rad
+            e["x"] = _clamp(cx + ux * dist, b_left + RING_EDGE_PAD + r, b_right - RING_EDGE_PAD - r)
+            e["y"] = _clamp(cy + uy * dist, b_top + RING_EDGE_PAD + r, b_bottom - RING_EDGE_PAD - r)
+
+    for scale_mul in (1.0, 0.86, 0.74, 0.62):
+        place_initial(scale_mul)
+        for _ in range(44):
+            max_corr = 0.0
+            for i in range(n):
+                a = entries[i]
+                ax, ay, ar = a["x"], a["y"], a["r"]
+                wa = 1.0 / (ar * ar)
+                for j in range(i + 1, n):
+                    b = entries[j]
+                    dx = b["x"] - ax
+                    dy = b["y"] - ay
+                    min_d = ar + b["r"] + RING_TARGET_GAP
+                    d2 = dx * dx + dy * dy
+                    if d2 < min_d * min_d:
+                        d = math.sqrt(d2)
+                        pen = min_d - d
+                        if d > 1e-5:
+                            ux, uy = dx / d, dy / d
+                        else:
+                            ang = i * 1.7 + j
+                            ux, uy = math.cos(ang), math.sin(ang)
+                        wb = 1.0 / (b["r"] * b["r"])
+                        inv_w = 1.0 / (wa + wb)
+                        ax -= ux * pen * (wa * inv_w)
+                        ay -= uy * pen * (wa * inv_w)
+                        b["x"] += ux * pen * (wb * inv_w)
+                        b["y"] += uy * pen * (wb * inv_w)
+                        if pen > max_corr:
+                            max_corr = pen
+                a["x"], a["y"] = ax, ay
+
+            for e in entries:
+                r = e["r"]
+                e_rx = inner_rx + RING_MOAT_GAP + r
+                e_ry = inner_ry + RING_MOAT_GAP + r
+                nx = (e["x"] - cx) / e_rx
+                ny = (e["y"] - cy) / e_ry
+                eu = math.hypot(nx, ny)
+                if eu < 1.0:
+                    if eu > 1e-5:
+                        scale_out = 1.004 / eu
+                        ox = (e["x"] - cx) * scale_out
+                        oy = (e["y"] - cy) * scale_out
+                    else:
+                        ox = math.cos(e["phi"]) * e_rx
+                        oy = math.sin(e["phi"]) * e_ry
+                    corr = math.hypot(cx + ox - e["x"], cy + oy - e["y"])
+                    e["x"], e["y"] = cx + ox, cy + oy
+                    if corr > max_corr:
+                        max_corr = corr
+
+                min_x = b_left + RING_EDGE_PAD + r
+                max_x = b_right - RING_EDGE_PAD - r
+                min_y = b_top + RING_EDGE_PAD + r
+                max_y = b_bottom - RING_EDGE_PAD - r
+                cx_pos = _clamp(e["x"], min_x, max_x) if min_x <= max_x else cx
+                cy_pos = _clamp(e["y"], min_y, max_y) if min_y <= max_y else cy
+                if cx_pos != e["x"] or cy_pos != e["y"]:
+                    corr = math.hypot(cx_pos - e["x"], cy_pos - e["y"])
+                    if corr > max_corr:
+                        max_corr = corr
+                    e["x"], e["y"] = cx_pos, cy_pos
+
+            if max_corr < 0.05:
+                break
+
+        clean = True
+        for i in range(n):
+            a = entries[i]
+            e_rx = inner_rx + RING_MOAT_GAP + a["r"]
+            e_ry = inner_ry + RING_MOAT_GAP + a["r"]
+            if math.hypot((a["x"] - cx) / e_rx, (a["y"] - cy) / e_ry) < 0.992:
+                clean = False
+                break
+            for j in range(i + 1, n):
+                b = entries[j]
+                min_d = a["r"] + b["r"] + RING_TARGET_GAP * 0.72
+                dx = b["x"] - a["x"]
+                dy = b["y"] - a["y"]
+                if dx * dx + dy * dy < min_d * min_d:
+                    clean = False
+                    break
+            if not clean:
+                break
+        if clean:
+            break
+
+    for e in entries:
+        out[e["key"]] = (e["x"], e["y"], e["r"], e["phi"])
+    return out

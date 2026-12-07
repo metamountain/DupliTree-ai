@@ -20,6 +20,7 @@ Keys:  click a cloud = zoom in, right click / Backspace = zoom out (stops at the
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import queue
@@ -40,6 +41,7 @@ from duplitree.ui import gpu, shortcuts, theme
 from duplitree.ui.cloud_dupes import CloudDupes, _under_abs
 from duplitree.ui.cloud_input import CloudInput
 from duplitree.ui.cloud_search import CloudSearch
+from duplitree.ui.cloud_layout import separate_cloud_homes
 from duplitree.ui.cloud_labels import CloudLabels
 from duplitree.ui.cloud_loader import (
     Cloud, FolderScene, Loader,
@@ -211,26 +213,12 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         self._mouse_dirty = False
         self._hit_grids: dict[int, tuple] = {}
         self.tip_alpha = 0.0
-        # (start, cloud index, +1 in / -1 out, transform inside or None, target folder, focus circle x, y, r)
-        self.zoom: tuple | None = None
-        # The one smooth retarget of an in-flight zoom-in, armed when its child
-        # scene lands mid-flight: (u_retarget, goal_the_flight_used, goal_in_parent,
-        # width, height) or None.  The goal glides between the two with a zero-slope
-        # weight, so the camera velocity never kinks.
-        self._zoom_target: tuple | None = None
+        self._init_nav_state()
         # Navigation destinations are built by the loader thread (SQL + pack off
-        # the UI thread, F6): _scene_seq is the number of the latest scene
-        # request, _scene_in the built scene ready to install, _pending_nav the
-        # navigation that must finish once its scene lands.
+        # the UI thread, F6): _scene_seq is the number of the latest scene request.
         self._scene_seq = 0
-        self._scene_in: FolderScene | None = None
-        self._pending_nav: tuple | None = None
         # The loader worker exited terminally: navigate() rejects new navigations
         self._loader_dead = False
-        # Picture of the folder we left, on top: (created, pixmap, its transform in today's world,
-        # cloud index to wait for before it fades, MORPH_WAIT_FIRST for "the child scene's first
-        # delivery is installed", or -1 for "no wait", fade start or None)
-        self.morph: tuple | None = None
         # Membrane tint crossfade state (paint side, see CloudPaint._tint_blend):
         # paths painted while their tint was still None, and the paths whose tint
         # arrived with the onset time of their grey -> tint fade.  Cleared on install.
@@ -249,7 +237,6 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         # The tick advances it toward the current fit once per frame on rest frames;
         # any navigation drops it, so the first rest frame re-seeds at _fit_all().
         self._rest_cam: tuple | None = None
-        self.scene_only = False            # paint without header and overlays (for the morph picture)
         # Hover highlight 0..1 per cloud ("c", ci) or file ("d", ci, di): eases in and out, never snaps.
         self.glow: dict[tuple, float] = {}
         self.glow_t = time.monotonic()
@@ -436,7 +423,12 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         leave through here: at the root of a scanned tree (parent_id is None,
         live scan included) nothing is above - the opened root is the top, and
         only the corner menu's "Home" entry (or the Home key) leaves to the
-        start screen; otherwise the usual zoom-out."""
+        start screen; otherwise the push-aside/loose-ring reverse transition."""
+        pending = getattr(self, "_nav_pending", None)
+        if pending is not None and pending["kind"] == "in":
+            self._scene_seq = 0
+            self._unwind_failed_nav(restore_history=True)
+            return
         if self.parent_id is None:
             return
         self.navigate(self.parent_id)
@@ -471,6 +463,7 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         self.sprite_family.clear()
         self.sprite_bytes = 0
         self.gpu_static.clear()
+        self.__dict__.get("_gpu_ring_static", {}).clear()
         if hasattr(self, "gpu_slot_dots"):
             self.gpu_slot_dots.clear()
         self.gpu_hot.clear()
@@ -541,6 +534,7 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         if self.loader is not None:
             self.loader.look = look
         self.gpu_static.clear()
+        self.__dict__.get("_gpu_ring_static", {}).clear()
         if hasattr(self, "gpu_slot_dots"):
             self.gpu_slot_dots.clear()
         self.gpu_hot.clear()
@@ -574,60 +568,35 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         self.loader.request_scene(self._scene_seq, self.loader.gen, folder_id, self.root_label,
                                   seed_from, view.width(), view.height(), first_path)
 
-    def _finish_pending_nav(self, scene: FolderScene) -> None:
-        """Install ``scene`` and run the navigation that was waiting for it.
-
-        When a different scene was built than the one the navigation awaited (a
-        newer open superseded it), the delivered scene is installed plainly and
-        the navigation is dropped, so the view rests on a consistent scene
-        instead of waiting for a scene that will never come.
-        """
-        nav = self._pending_nav
-        self._pending_nav = None
-        kind = nav[0]
-        if kind == "arrive":
-            _, c, target, focus, cam0, pic = nav
-            if scene.row[0] != target:
-                self._install_folder(scene)
-                self.zoom = None
-                self._zoom_target = None
-                return
-            self._install_folder(scene)
-            self._arrive_settle(c, target, focus, cam0, pic)
-        else:      # "zoomout"
-            _, target, pic, old_path, kids, view = nav
-            if scene.row[0] != target:
-                self._install_folder(scene, old_path)
-                self.zoom = None
-                self._zoom_target = None
-                return
-            self._install_folder(scene, old_path)
-            self._zoomout_after(pic, old_path, kids, view)
-
-    def _install_folder(self, scene: FolderScene, first_path: str | None = None) -> None:
+    def _install_folder(self, scene: FolderScene, first_path: str | None = None,
+                        *, keep_bodies: bool = False) -> None:
         # A new scene voids the in-flight expectations of any other one.
         self._live_handover_ease.clear()
         self._scene_seq = 0
-        self._scene_in = None
-        self._pending_nav = None
+        if not keep_bodies:
+            self._clear_nav_state()
         self.folder_id, self.folder_name, self.folder_path, self.parent_id, total, files, folders = scene.row
         folder_id = self.folder_id
         self.total, self.total_files, self.total_folders = total, files, folders
         self.crumbs = scene.crumbs
         clouds = self.clouds = scene.clouds
+        for c in clouds:
+            if not hasattr(c, "_base_r"):
+                c._base_r = c.r
+            if not keep_bodies:
+                c.r = c._base_r
+                c.x, c.y = c.hx, c.hy
+            c._rad_scale = 1.0
+            c._body_alpha = 1.0
+            c._coalescing = False
+            c._hide_membrane = False
         self.links, self.dupe_groups, self.dupe_waste = [], 0, 0
         self.analysis_badges = {}
         self._analysis_folder_badges = {}
-        self.hover_cloud, self.hover_dot, self.hover_link = -1, None, -1
+        self.hover_cloud, self.hover_ring, self.hover_dot, self.hover_link = -1, -1, None, -1
         self.hover_bar = None
         self.focus, self.sim, self.press = None, set(), {}
-        # A new scene: the search camera state belonged to the scene
-        # that is leaving (the pending pick survives - it is what this very navigation
-        # was for).
         self.search_fly = self.search_cam = self.search_pulse = None
-        # A navigation started by a type-bar click keeps its pending pulse across the
-        # install it triggers; any other install cancels the type-bar actions (the
-        # user navigated away).
         if self._bar_keep:
             self._bar_keep = False
         else:
@@ -636,23 +605,12 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
             self.bar_pulse = None
         self.search_rects = []
         self._close_panel()
-        self.morph = None
-        self._zoom_target = None
         self._rest_cam = None
-        # A new scene brings new clouds: their tint fades are tracked from scratch.
         self._tint_grey.clear()
         self._tint_onset.clear()
-        # The new folder's first type bar draws at its exact shares: no glide from
-        # the previous folder's bar.  (Shares are fractions, so a resize needs
-        # nothing here.)
         self._bar_shown = {}
         self._bar_t = 0.0
-        # The header/footer rows switch to this folder's text in this tick: start
-        # their cross-fade over HUD_FADE_S (CloudPaint._hud_fade) instead of
-        # swapping the text in a single frame.
         self._hud_onset = time.monotonic()
-        # The per-label visibility flags belong to the scene that is leaving (F11):
-        # its clouds and dots are replaced by this one.
         self._file_label_on.clear()
         self._cloud_label_on.clear()
         self._group_label_on.clear()
@@ -660,18 +618,16 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         self.glow.clear()
         self.loader.gen += 1
         self.loader.first = True
-        self.loader.scene = clouds       # the worker settles grown scenes' homes (F3)
+        # When keeping live physics bodies, hand the loader thread pristine copies
+        # whose .r/.hx/.hy are never mutated by screen-space animation ticks, so
+        # root content_radius cache keys stay exact and thread-safe.
+        loader_clouds = ([dataclasses.replace(c, r=c._base_r, x=c.hx, y=c.hy) for c in clouds]
+                         if keep_bodies else clouds)
+        self.loader.scene = loader_clouds       # the worker settles grown scenes' homes (F3)
         self._cells_t0 = time.perf_counter()
         self._cells_logged = not clouds
         order = sorted(range(len(clouds)), key=lambda i: not (first_path and clouds[i].id is not None and (
             first_path == clouds[i].path or first_path.startswith(clouds[i].path + "/"))))
-        # Crowded folders (many subfolders): satellite bubbles whose on-screen
-        # radius is below 16 px cannot show readable file dots - request the
-        # lightweight colour-only delivery (k=0) for them instead of a file
-        # fetch, so 200+ bubbles color in within a few ticks.  The scale is the
-        # scene's resting fit: this method also runs mid zoom-in (the handoff
-        # installs before the zoom state is dropped), where the zoomed camera
-        # would read the stale cloud index off the scene we just swapped in.
         if len(clouds) > 32 and self.width() > 0 and self.height() > 0:
             s = self._fit_all()[0]
             crowded = True
@@ -679,12 +635,12 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
             s, crowded = 0.0, False
         for i in order:
             c = clouds[i]
-            if crowded and c.kind == "dir" and c.r * s < 16.0:
+            if crowded and c.kind == "dir" and getattr(c, "_base_r", c.r) * s < 16.0:
                 k = 0
             else:
                 k = max(4, min(220, int(FILE_BUDGET * c.bytes / max(total, 1)) + 4))
-            self.loader.jobs.put((self.loader.gen, i, c, k, total, folder_id))
-        self.fade_t0 = time.monotonic()
+            self.loader.jobs.put((self.loader.gen, i, loader_clouds[i], k, total, folder_id))
+        self.fade_t0 = 0.0 if keep_bodies else time.monotonic()
         if self.parent_id is not None:
             self.last_child[self.parent_id] = folder_id
         if "open_folder_done" not in self.load_marks:
@@ -694,13 +650,8 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         """Drain the loader's scene channel (``_tick`` and the tests).
 
         The destination scene (SQL + pack) was built on the loader thread (F6);
-        here, on the UI thread, it is only installed.  A navigation that was
-        waiting for it (``_pending_nav``) finishes now; a plain open installs it
-        on the spot.  Handoffs from superseded requests are dropped in the
-        same tick (the queue is FIFO, so every stale entry sits before the
-        matching one); the drain stops at the first match.  A failure entry is
-        an exception in the scene slot: it unwinds only the matching navigation
-        (``_scene_failed``) and keeps the loader worker alive.
+        here, on the UI thread, it is swapped into the live push-aside/loose-ring
+        simulation without blocking.  Superseded requests are dropped immediately.
         """
         if self.loader is None or self._loader_dead:
             return
@@ -716,64 +667,35 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
                 self._scene_failed(scene)
                 break
             self._nav_hist_saved = None
-            self._scene_in = scene
-            if self._pending_nav is not None:
-                self._finish_pending_nav(scene)
-            elif self.zoom is None:
+            if self._nav_pending is not None:
+                self._complete_nav_handoff(scene)
+            else:
                 self._install_folder(scene)
-            elif self.zoom is not None and self.zoom[2] > 0:
-                self._retarget_zoom(scene)
             break
-        # A navigation is in flight: it consumes the held scene at its end
-        # (_arrive_in), so the camera never sees a mid-zoom scene swap
-        # (its cloud index would go stale).
 
     def _scene_failed(self, exc: BaseException) -> None:
         """The loader thread failed to build a destination scene (a request
         error, not a worker death): unwind only the navigation that was
-        waiting for it - the pending handoff plus the in-flight zoom it
-        would have finished - and keep the loader working for the next
-        request (the fatal channel, ``_loader_failed``, stays reserved for the
-        worker exiting)."""
+        waiting for it and keep the loader working for the next request."""
         _log.error("Scene build failed: %s", exc)
         self.toast = (f"scene load error: {exc}", time.monotonic(),
                       QPointF(self.width() / 2, self.HEAD))
-        self._pending_nav = None
-        self._scene_in = None
-        self.zoom = None
-        self._zoom_target = None
+        self._unwind_failed_nav(restore_history=True)
         self._bar_keep = False
         self.bar_pending = None
-        saved = getattr(self, "_nav_hist_saved", None)
-        if saved is not None:
-            self.back_stack, self.fwd_stack = saved
-            self._nav_hist_saved = None
         if self.loader is not None:
             self.loader.quiet.set()
 
     def _loader_failed(self, exc: BaseException) -> None:
-        """The loader thread died (e.g. the snapshot became unreadable).
-
-        Interactive: a recoverable message, the view keeps its current scene and
-        the loader stops (no navigation can build scenes anymore).  Startup: the
-        transition can never finish without the loader's cells, so take the same
-        error exit a failed scan takes - never wait forever.
-        """
+        """The loader thread died (e.g. the snapshot became unreadable)."""
         _log.error("Snapshot loader failed: %s", exc)
         self._loader_dead = True
         self.toast = (f"snapshot read error: {exc}", time.monotonic(),
                       QPointF(self.width() / 2, self.HEAD))
         self._scene_seq = 0
-        self._scene_in = None
-        self._pending_nav = None
-        self.zoom = None
-        self._zoom_target = None
+        self._unwind_failed_nav(restore_history=True)
         self._bar_keep = False
         self.bar_pending = None
-        saved = getattr(self, "_nav_hist_saved", None)
-        if saved is not None:
-            self.back_stack, self.fwd_stack = saved
-            self._nav_hist_saved = None
         self.loader.stop()
         if self.startup_phase is not None:
             app = QApplication.instance()
@@ -788,10 +710,6 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         self._poll_analysis_job()
         changed = False
         heavy = empty = 0
-        # A waiting landing picture must not jump when the first delivery grows
-        # the scene bounds: remember the camera it still rests on (the gate
-        # re-anchors the picture to it when the fade starts).
-        cam0 = self._fit() if (self.morph is not None and self.morph[3] == self.MORPH_WAIT_FIRST) else None
         if self.loader is not None:
             # Dots-bearing deliveries stay capped at MAX_DELIVERIES_PER_TICK;
             # label-only satellite deliveries (k=0, no dots) are cheap, so they
@@ -842,18 +760,30 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
                             source.r = max(source.r, hull)
                         if not self._live_handover_ease:
                             c.pack = source.pack
-                            target_r = max(source.r if c is not source else getattr(c, "_target_r", c.r), hull)
+                            target_r = max(source.r if c is not source else getattr(c, "_target_r", getattr(c, "_base_r", c.r)), hull)
                             if self.startup_phase is not None:
                                 c.r = max(c.r, target_r)
+                                c._base_r = c.r
+                            elif getattr(self, "_nav_animating", False):
+                                c._base_r = max(getattr(c, "_base_r", c.r), target_r)
                             elif target_r > c.r:
                                 c._target_r = target_r
-                        if grew and homes and len(homes) == len(self.clouds):
-                            for o, dest, (hx, hy) in zip(self.clouds, layout, homes):
-                                if o is not dest:
-                                    dest.hx, dest.hy = hx, hy
-                                    if self._live_handover_ease:
-                                        continue
-                                o.hx, o.hy = hx, hy
+                        if grew:
+                            if homes and len(homes) == len(self.clouds):
+                                for o, dest, (hx, hy) in zip(self.clouds, layout, homes):
+                                    if o is not dest:
+                                        dest.hx, dest.hy = hx, hy
+                                        if self._live_handover_ease:
+                                            continue
+                                    o.hx, o.hy = hx, hy
+                            if not self._live_handover_ease and self.startup_phase is None:
+                                s_now = max(self._fit_all()[0], 1e-6)
+                                separate_cloud_homes(self.clouds, 2.2 / s_now, min_r=2.5 / s_now)
+                                if layout is not self.clouds:
+                                    for o, dest in zip(self.clouds, layout):
+                                        dest.hx, dest.hy = o.hx, o.hy
+                        if getattr(self, "_nav_animating", False):
+                            self._refresh_body_targets()
                     changed = True
                     if dots:
                         heavy += 1
@@ -919,29 +849,13 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
             self._complete_live_handover()
         if self._step_live_handover():
             self.update()
-        if self.zoom is not None and time.monotonic() - self.zoom[0] >= self.ZOOM_S:
-            _, ci, direction, _, target, focus = self.zoom
-            if direction > 0:
-                if (self.folder_id != target or self._pending_nav is not None
-                        or self._scene_in is not None):
-                    if self._arrive_in(self.clouds[ci], target, focus):
-                        self.zoom = None
-                        self._zoom_target = None
-                else:
-                    self.zoom = None
-                    self._zoom_target = None
-            elif self._pending_nav is None:
-                self.zoom = None
-                self._zoom_target = None
+        cur_sz = (self.width(), self.height())
+        if cur_sz != self._last_size and cur_sz[0] > 0 and cur_sz[1] > 0:
+            self._last_size = cur_sz
+            if self._ring_clouds or self._nav_animating:
+                self._relayout_for_resize()
         now = time.monotonic()
-        if self.zoom is None:
-            self.loader.quiet.set()
-        else:
-            self.loader.quiet.clear()
-        # Resting camera: at rest, ease the camera toward the current
-        # fit once per frame before any _fit() reader (hover, morph re-anchor,
-        # group physics, search fly) runs - otherwise _fit()'s out-of-band
-        # target check drops _rest_cam and snaps the camera in one frame.
+        self.loader.quiet.set()
         if self._at_rest_cam():
             rest_target = self._fit_all()
             rest_moving = self._rest_ease(rest_target, now) != rest_target
@@ -952,56 +866,23 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
             self._update_hover()
             changed = True
         glow_moving = self._ease_glow(now)
-        if self.morph is not None:
-            created, pic, tf, wait, fade = self.morph
-            if fade is None:
-                if wait == self.MORPH_WAIT_FIRST:
-                    # The landing's picture stays fully opaque until the child
-                    # scene's first delivery is installed - never fading over
-                    # the empty child scene - and at the latest MORPH_WAIT_MAX_S
-                    # after the flight has ended (safety cap for a lost delivery).
-                    ready = (any(c.loaded for c in self.clouds)
-                             or now - created >= self.MORPH_WAIT_MAX_S)
-                    if ready and cam0 is not None:
-                        # The delivery that released the picture grew the scene
-                        # bounds, so the fit scale changed: re-anchor the picture
-                        # to the camera it rested on, or the whole picture
-                        # rescales in one frame (the old install pop).
-                        s1, ox1, oy1 = self._fit()
-                        r0 = cam0[0] / tf[0]
-                        ax, ay = cam0[1] - tf[1] * r0, cam0[2] - tf[2] * r0
-                        tf = (s1 / r0, (ox1 - ax) / r0, (oy1 - ay) / r0)
-                else:
-                    ready = (wait < 0 or wait >= len(self.clouds) or self.clouds[wait].loaded
-                             or now - created > 1.5)
-                if ready:
-                    self.morph = (created, pic, tf, wait, now)      # what replaces it is there: let it go
-            elif fade is not None and now - fade >= self.MORPH_S:
-                self.morph = None
         phys_moving = self._physics()
-        # The search camera: start the fly-to once the navigated scene is at rest, run
-        # the two-pulse glow of the picked hit, and hand the landing camera to the
-        # rest state (F13: the field, the fly and the pulse keep the frame alive).
         self._search_anim(now)
-        # The type bar: the in-flight snapshot lookup, the pending pulse, and the
-        # pulse itself keep the frame alive until they are done (F13).
         self._type_anim(now)
-        # The drawn type-bar shares ease toward the current parts once per frame
-        # (paint only reads _bar_shown, never advances it); while the ease still
-        # moves, the frames below must stay alive.
         bar_easing = self._ease_type_bar(now)
         if not self._at_rest_cam():
             self._rest_cam = None
             rest_moving = False
         if (changed or glow_moving or phys_moving or self.motion or self._rows_pending()
-                or self.zoom is not None or self.morph is not None
+                or self._nav_busy()
                 or self.toast is not None or self.panel is not None
                 or self._hint_t0 is not None or self.help_open or self.search_open
                 or self.search_fly is not None or self.search_pulse is not None
                 or self.type_lookup is not None or self.bar_pending is not None
                 or self.bar_pulse is not None or self.hover_bar is not None
                 or getattr(self, "_analysis_job", None) is not None
-                or self.hover_cloud >= 0 or self.hover_link >= 0 or self.focus is not None
+                or self.hover_cloud >= 0 or self.hover_ring >= 0
+                or self.hover_link >= 0 or self.focus is not None
                 or any(now - t < self.TINT_FADE_S for t in self._tint_onset.values())
                 or now - self._hud_onset < self.HUD_FADE_S
                 or bar_easing

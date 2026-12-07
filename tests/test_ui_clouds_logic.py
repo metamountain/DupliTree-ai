@@ -14,9 +14,8 @@ never shown, so it stays without a GL context.  Coverage:
   open-up rule, the MAX_GROUPS cap, and the full job pipeline on a scanned
   tree (file rows, zero-byte files at the minimum drawable radius, dust
   aggregation, per-group dust, radii, packing, stale-generation skipping);
-* the view's stateless camera/geometry helpers: ``_zoom_u``, ``_fly_target``,
-  ``_blend``, ``_bubble_of``, ``_align``, ``_into_circle``, ``_bez``,
-  ``_smooth``, ``_dot_pos``, ``_abs``, ``_folder_abs``, ``_panel_hit``,
+* the view's stateless camera/geometry helpers: ``_bubble_of``, ``_bez``,
+  ``_dot_pos``, ``_abs``, ``_folder_abs``, ``_panel_hit``,
   ``_link_offscreen``, ``_link_poly``/``_catmull_rom``/``_taper_groups``/
   ``_poly_point`` and the bucketed stroked taper of ``_paint_links`` (120S);
 * the text helpers ``_metrics`` and ``_elide`` on the Spleen font;
@@ -1465,7 +1464,7 @@ def test_view_loader_failure_stops_the_loader_without_hanging(qapp, tmp_path):
         v._tick()                           # the error branch of the results loop
         v.loader.join(timeout=10)
         assert not v.loader.is_alive()
-        assert v.zoom is None and v._scene_in is None
+        assert not v._nav_busy() and v._scene_seq == 0
     finally:
         v.loader.stop()
         v.close()
@@ -1549,8 +1548,8 @@ def test_navigate_runs_no_sql_on_the_ui_thread(qapp, tmp_path):
     spy = ConSpy(v.con)
     v.con = spy
     try:
-        v.navigate(a_id)                   # zoom in; the scene goes to the loader
-        assert v.zoom is not None
+        v.navigate(a_id)                   # push-aside starts; the scene goes to the loader
+        assert v._nav_busy()
         wall = time.time() + 30.0
         while v.folder_id != a_id and time.time() < wall:
             v._tick()
@@ -1565,87 +1564,8 @@ def test_navigate_runs_no_sql_on_the_ui_thread(qapp, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# CloudView camera helpers (stateless, run on the bare instance)               #
+# CloudView geometry helpers (stateless, run on the bare instance)            #
 # --------------------------------------------------------------------------- #
-
-
-def test_zoom_u_zoom_in_uses_smootherstep(bare_view, monkeypatch):
-    # ZOOM_S = 1.1 s; zoom-in plays smootherstep (soft start, soft stop).
-    monkeypatch.setattr(clouds.time, "monotonic", lambda: 100.0)
-    view = bare_view
-    for t0, expected in ((100.0, 0.0), (99.45, 0.5), (98.9, 1.0), (90.0, 1.0)):
-        view.zoom = (t0, 0, 1, None, None, None)
-        assert close(view._zoom_u(), expected, 1e-9)
-    # Soft start and soft stop: first and last slivers have near-zero slope.
-    eps = 1e-3
-    view.zoom = (100.0 - eps, 0, 1, None, None, None)
-    assert view._zoom_u() / eps < 1e-3
-    view.zoom = (100.0 - (CloudView.ZOOM_S - eps), 0, 1, None, None, None)
-    assert (1.0 - view._zoom_u()) / eps < 1e-3
-
-
-def test_zoom_u_zoom_out_runs_in_reverse(bare_view, monkeypatch):
-    monkeypatch.setattr(clouds.time, "monotonic", lambda: 100.0)
-    view = bare_view
-    for t0, expected in ((100.0, 1.0), (99.45, 0.5), (98.9, 0.0), (90.0, 0.0)):
-        view.zoom = (t0, 0, -1, (1.0, 0.0, 0.0), None, None)
-        assert close(view._zoom_u(), expected, 1e-9)
-
-
-def test_zoom_u_mirror_zoom_out_retraces_zoom_in(bare_view, monkeypatch):
-    # Without an inside transform the zoom-out is the zoom-in curve played backwards.
-    monkeypatch.setattr(clouds.time, "monotonic", lambda: 100.0)
-    view = bare_view
-    for elapsed in (0.0, 0.2, 0.55, 0.9, 1.1):
-        view.zoom = (100.0 - elapsed, 0, 1, None, None, None)
-        forward = view._zoom_u()
-        view.zoom = (100.0 - (1.1 - elapsed), 0, -1, None, None, None)
-        assert close(view._zoom_u(), forward, 1e-9)
-
-
-def test_fly_target_pushes_radially_away_from_zoom(bare_view):
-    z = Cloud(2, "z", "z", 1, 0, 0, "dir")
-    z.hx, z.hy = 10.0, 5.0
-    c = Cloud(3, "c", "c", 1, 0, 0, "dir")
-    c.hx, c.hy = 20.0, 5.0
-    span = 30.0
-    # the zoomed folder itself never moves
-    assert CloudView._fly_target(z, z, 0.7, span) == (z.hx, z.hy)
-    # at rest (u=0) everything sits at home
-    x, y = CloudView._fly_target(c, z, 0.0, span)
-    assert (x, y) == (c.hx, c.hy)
-    # at full zoom the offset is 1.5 * span, directed away from z
-    x, y = CloudView._fly_target(c, z, 1.0, span)
-    dx, dy = x - c.hx, y - c.hy
-    assert close(math.hypot(dx, dy), 1.5 * span, 1e-9)
-    ux, uy = (c.hx - z.hx), (c.hy - z.hy)
-    d = math.hypot(ux, uy)
-    assert close(dx / (1.5 * span), ux / d, 1e-9)
-    assert close(dy / (1.5 * span), uy / d, 1e-9)
-    # mid flight: the quadratic ease scales the offset
-    x, y = CloudView._fly_target(c, z, 0.5, span)
-    assert close(math.hypot(x - c.hx, y - c.hy), 1.5 * span * 0.25, 1e-9)
-
-
-def test_blend_matches_both_transforms_at_the_ends(bare_view):
-    # Both transforms pin the world point (wx, wy) to the same screen point,
-    # as _fit always keeps the world centre on the viewport centre.
-    a = (2.0, 100.0, -50.0)
-    wx, wy = 7.0, -3.0
-    b = (8.0, wx * a[0] + a[1] - wx * 8.0, wy * a[0] + a[2] - wy * 8.0)
-    assert close(a[0] * wx + a[1], b[0] * wx + b[1], 1e-9)   # same screen point
-    for u in (0.0, 0.5, 1.0):
-        s, ox, oy = CloudView._blend(a, b, u, wx, wy)
-        # the anchored point stays fixed on screen across the whole blend
-        assert close(wx * s + ox, wx * a[0] + a[1], 1e-6)
-        assert close(wy * s + oy, wy * a[0] + a[2], 1e-6)
-    s0, ox0, oy0 = CloudView._blend(a, b, 0.0, wx, wy)
-    assert close(s0, a[0]) and close(ox0, a[1]) and close(oy0, a[2])
-    s1, ox1, oy1 = CloudView._blend(a, b, 1.0, wx, wy)
-    assert close(s1, b[0]) and close(ox1, b[1]) and close(oy1, b[2])
-    # scale interpolates geometrically
-    s_mid, _ox, _oy = CloudView._blend(a, b, 0.5, wx, wy)
-    assert close(s_mid, math.sqrt(a[0] * b[0]), 1e-9)
 
 
 def test_bubble_of_parent_and_kid(bare_view):
@@ -1670,54 +1590,6 @@ def test_bubble_of_parent_and_kid(bare_view):
     assert CloudView._bubble_of(parent, loose) is None
 
 
-def test_align_fits_child_world_into_parent_bubble(bare_view):
-    parent = Cloud(1, "P", "P", 1, 0, 0, "dir")
-    parent.hx, parent.hy = 50.0, -20.0
-    parent.r = 20.0
-    g = Group(2, "a", "P/a", 100, 1)
-    g.x, g.y, g.r = 10.0, 0.0, 5.0
-    parent.groups = [g]
-    # the child's world: one cloud sitting at (3, 4)
-    kid = Cloud(2, "a", "P/a", 100, 1, 0, "dir")
-    kid.hx, kid.hy, kid.r, kid.pack = 3.0, 4.0, 5.0, 5.0
-    a, bx, by = CloudView._align(parent, [kid])
-    # the child's centre lands on the bubble centre (in the parent's world)
-    assert close(a * kid.hx + bx, parent.hx + g.x, 1e-6)
-    assert close(a * kid.hy + by, parent.hy + g.y, 1e-6)
-    # scale: bubble area over child area
-    assert close(a, math.sqrt(g.r ** 2 / kid.r ** 2), 1e-9)
-
-
-def test_align_falls_back_to_into_circle(bare_view):
-    parent = Cloud(1, "P", "P", 1, 0, 0, "dir")
-    parent.hx, parent.hy, parent.r = 0.0, 0.0, 20.0
-    parent.groups = []                       # no bubbles: fit the pack instead
-    kids = [Cloud(None, "", "", 0, 0, 0, "") for _ in range(3)]
-    for k, (hx, hy, pk) in zip(kids, [(-5.0, 0.0, 3.0), (5.0, 0.0, 3.0),
-                                      (0.0, 6.0, 2.0)]):
-        k.hx, k.hy, k.pack = hx, hy, pk
-    a, bx, by = CloudView._align(parent, kids)
-    # every kid stays inside the parent circle after the mapping
-    for k in kids:
-        px, py = a * k.hx + bx, a * k.hy + by
-        assert math.hypot(px, py) + a * k.pack <= parent.r + 1e-6
-
-
-def test_into_circle_scales_pack_to_the_circle(bare_view):
-    circle = (4.0, 6.0, 10.0)
-    kids = [Cloud(None, "", "", 0, 0, 0, "") for _ in range(2)]
-    kids[0].hx, kids[0].hy, kids[0].pack = 2.0, 0.0, 2.0
-    kids[1].hx, kids[1].hy, kids[1].pack = -2.0, 0.0, 2.0
-    a, bx, by = CloudView._into_circle(circle, kids)
-    # pack centre (0, 0) maps to the circle centre
-    assert close(bx, circle[0], 1e-9) and close(by, circle[1], 1e-9)
-    # reach = 4, circle r = 10 -> a = 2.5
-    assert close(a, 10.0 / 4.0, 1e-9)
-    # and the empty pack leaves the world unmoved but centred
-    a0, bx0, by0 = CloudView._into_circle(circle, [])
-    assert (a0, bx0, by0) == (1.0, circle[0], circle[1])
-
-
 def test_bez_endpoints_and_midpoint(bare_view):
     cp = (0.0, 0.0, 10.0, 20.0, 30.0, -10.0, 40.0, 0.0)
     x, y = CloudView._bez(cp, 0.0)
@@ -1736,11 +1608,6 @@ def test_bez_endpoints_and_midpoint(bare_view):
         assert 0.0 < x < 20.0
 
 
-# --------------------------------------------------------------------------- #
-# camera progress: _smooth, the smooth retarget                               #
-# ---------------------------------------------------------------------------
-
-
 def _fit_view(view):
     """The bare view extended with the few attributes the ``_fit`` branches read
     (widget size shadowed, two packed clouds, all animation state cleared)."""
@@ -1751,27 +1618,8 @@ def _fit_view(view):
     c2 = Cloud(2, "b", "b", 50, 0, 0, "dir")
     c2.hx, c2.hy, c2.r, c2.pack = 10.0, 0.0, 4.0, 5.0
     view.clouds = [c1, c2]
-    view.zoom = None
-    view._zoom_target = None
-    view.morph = None
+    view._init_nav_state()
     return view
-
-
-def test_smooth_endpoints_symmetry_and_zero_end_slopes(bare_view):
-    p = CloudView._smooth
-    assert p(-0.5) == 0.0 and p(0.0) == 0.0
-    assert p(0.5) == 0.5
-    assert p(1.0) == 1.0 and p(1.5) == 1.0
-    h = 1e-4
-    assert p(h) / h < 1e-4
-    assert (1.0 - p(1.0 - h)) / h < 1e-4
-    prev = -1.0
-    for i in range(1, 21):
-        x = i / 20.0
-        v = p(x)
-        assert v > prev
-        assert close(p(1.0 - x), 1.0 - v, 1e-9)
-        prev = v
 
 
 def test_dot_pos_screen_mapping(bare_view):
@@ -1848,32 +1696,6 @@ def test_rest_cam_resize_and_new_scene_snap(bare_view, monkeypatch):
     v.clouds[0].r = v.clouds[0].pack = 4.0
     assert v._fit() == v._fit_all()
     assert v._rest_cam[:3] == v._fit_all()
-
-
-def test_rest_cam_navigation_paths_untouched(bare_view, monkeypatch):
-    """During a zoom `_fit()` blends toward the focus target and drops `_rest_cam`;
-    at rest it holds `_fit_all()` seamlessly."""
-    v = _fit_view(bare_view)
-    clock = {"now": 100.0}
-    monkeypatch.setattr(clouds.time, "monotonic", lambda: clock["now"])
-    v._rest_cam = None
-    fit = v._fit_all()
-    t0 = clock["now"]
-    # a zoom in flight: blends cleanly toward _focus_goal without touching _rest_cam
-    focus = (0.0, 0.0, 1.0)
-    v.zoom = (t0, 0, 1, None, 1, focus)
-    v._rest_cam = None
-    clock["now"] = t0 + CloudView.ZOOM_S / 2
-    u = v._zoom_u()
-    assert v._fit() == CloudView._blend(fit, v._focus_goal(focus), u, 0.0, 0.0)
-    assert v._rest_cam is None
-    # the flight is over: the rest frame holds the scene's fit seamlessly
-    v.zoom = None
-    v._rest_cam = None
-    clock["now"] = t0 + CloudView.ZOOM_S / 2
-    assert v._fit() == fit
-    clock["now"] = t0 + CloudView.ZOOM_S
-    assert v._fit() == fit
 
 
 def test_rest_cam_keep_alive_while_easing(bare_view, monkeypatch):
@@ -2539,26 +2361,17 @@ def test_two_whole_label_sizes_drawn_1_to_1(empty_scan_view):
     assert sizes == {16, 24}
 
 
-def test_elision_scale_freezes_during_a_navigation(bare_view):
-    """F10: while a navigation runs, label elision widths are pinned at the scale
-    the navigation started from (the scene's fit for a zoom-in, the inside blend's
-    scale for a reverse zoom), so labels keep the text they had at the switch; at
-    rest the live camera scale is used."""
+def test_elision_scale_freezes_during_a_flight(bare_view):
+    """F10: while a search/link flight runs, label elision widths stay pinned at
+    the flight start scale; at rest the live camera scale is used."""
     view = bare_view
     view.clouds = []
     view.width = lambda: 1920
     view.height = lambda: 1080
     assert view._label_s(1.7) == 1.7
-    # zoom in: the parent scene sits at its fit while the zoom runs
-    view.zoom = (0.0, 0, 1, None, None, None)
-    fit = view._fit_all()[0]
-    assert view._label_s(0.4) == fit
-    assert view._label_s(4.0) == fit
-    # reverse zoom: pinned at the inside blend's start scale
-    view.zoom = (0.0, 0, -1, (2.5, 10.0, 20.0), None, None)
+    view.search_fly = (0.0, 0.4, (0.0, 0.0), (2.5, 10.0, 20.0), 5.0)
     assert view._label_s(0.4) == 2.5
-    # navigation over: the labels follow the live camera again
-    view.zoom = None
+    view.search_fly = None
     assert view._label_s(0.7) == 0.7
 
 
@@ -2700,7 +2513,7 @@ def test_view_drops_a_stale_scene_failure_and_installs_the_new_scene(qapp, tmp_p
         v._tick()
         assert v.folder_id == a_id            # the newer scene installed
         assert v.loader.gen == gen0 + 1
-        assert v._scene_seq == 0 and v._scene_in is None and v._pending_nav is None
+        assert v._scene_seq == 0 and v._nav_pending is None
         assert v.loader.is_alive()            # the stale failure touched nothing
     finally:
         v.loader.stop()
@@ -2709,26 +2522,18 @@ def test_view_drops_a_stale_scene_failure_and_installs_the_new_scene(qapp, tmp_p
 
 def test_view_unwinds_a_failed_scene_and_still_navigates(qapp, tmp_path):
     """The destination scene of a running navigation fails: the view unwinds
-    exactly that navigation (pending handoff, zoom), keeps its current
-    scene, keeps the loader worker alive, and the next navigation completes
-    on the same worker (task 71a)."""
+    exactly that navigation, keeps its current scene, keeps the loader worker
+    alive, and the next navigation completes on the same worker (task 71a)."""
     v, a_id, db = _view_on_nav_tree(qapp, tmp_path)
     try:
-        v.navigate(a_id)                    # arm the zoom-in and its scene request
-        assert v.zoom is not None
-        # The destination build fails, as the loader thread reports it on the
-        # scene channel (the loader is stopped, so nothing races the injection).
+        v.navigate(a_id)
+        assert v._nav_pending is not None
         v.loader.stop()
         v.loader.scene_out.put((v._scene_seq, RuntimeError("the folder is gone")))
         v._tick()
-        assert v.zoom is None               # the failed zoom is unwound
-        assert v._pending_nav is None and v._scene_in is None
-        assert v.folder_id != a_id          # the view keeps its current scene
+        assert v._nav_pending is None
+        assert v.folder_id != a_id
         assert v.toast is not None
-        # The view keeps working: a fresh worker (a stopped thread cannot be
-        # restarted; a real recoverable failure leaves the same worker alive,
-        # see test_scene_failure_keeps_the_worker_alive_for_the_retry) serves
-        # the next scene request and the navigation runs to its end.
         v.loader = Loader(db, v.results)
         v.loader.start()
         v.navigate(a_id)
@@ -2745,35 +2550,25 @@ def test_view_unwinds_a_failed_scene_and_still_navigates(qapp, tmp_path):
 
 def test_navigate_is_rejected_after_a_terminal_loader_failure(qapp, tmp_path):
     """After the loader worker exits terminally, a further click is rejected
-    before it touches the history stacks or the camera: no zoom, no pending
-    navigation, no scene request (the view rests on its scene)."""
+    before it touches the history stacks or starts any navigation."""
     v, a_id, _db = _view_on_nav_tree(qapp, tmp_path)
     try:
         v.results.put((v.loader.gen, -1, RuntimeError("unreadable snapshot"), 0.0, []))
-        v._tick()                           # the fatal result channel
+        v._tick()
         v.loader.join(timeout=10)
         assert not v.loader.is_alive()
         assert v._loader_dead
         n_back = len(v.back_stack)
         v.navigate(a_id)
-        assert v.zoom is None
+        assert not v._nav_busy()
         assert len(v.back_stack) == n_back
-        assert v._scene_seq == 0 and v._scene_in is None and v._pending_nav is None
+        assert v._scene_seq == 0 and v._nav_pending is None
     finally:
         v.loader.stop()
         v.close()
 
 
-# --------------------------------------------------------------------------- #
-# Task 93 + 118a: the zoom-in landing - the picture never fades over the      #
-# empty child scene, the tint crossfades                                      #
-# --------------------------------------------------------------------------- #
-
-
-def _landing_morph_view(qapp, tmp_path, monkeypatch, t0: float):
-    """A real view on the nav tree with its loader stopped and a hand-built
-    landing morph: one unloaded child cloud, the picture waiting (fade=None)
-    for the child's first delivery, the clock driven by the test."""
+def _resting_delivery_view(qapp, tmp_path, monkeypatch, t0: float):
     v, _a_id, _db = _view_on_nav_tree(qapp, tmp_path)
     v.loader.stop()
     v.loader.join(timeout=10)
@@ -2781,48 +2576,17 @@ def _landing_morph_view(qapp, tmp_path, monkeypatch, t0: float):
         v.results.get_nowait()
     clock = {"now": t0}
     monkeypatch.setattr(clouds.time, "monotonic", lambda: clock["now"])
-    v.zoom = v.morph = None
+    v._clear_nav_state()
     v.glow.clear()
-    v.glow_t = t0                      # the fake clock must not jump the glow easing
-    v.clouds = [Cloud(1, "k", "k", 100, 1, 0, "dir")]
-    v.morph = (t0, None, (1.0, 0.0, 0.0), CloudView.MORPH_WAIT_FIRST, None)
+    v.glow_t = t0
     return v, clock
 
 
-def test_landing_morph_waits_for_the_first_delivery(qapp, tmp_path, monkeypatch):
-    """The landing's picture must never fade over the empty child scene: the
-    morph keeps fade=None until a child cloud is loaded, then the fade starts
-    at once - and the safety cap starts it even without a delivery, at the
-    latest MORPH_WAIT_MAX_S after the morph was created."""
-    v, clock = _landing_morph_view(qapp, tmp_path, monkeypatch, 1000.0)
-    try:
-        v._tick()
-        assert v.morph[4] is None                 # nothing delivered: the picture stays opaque
-        clock["now"] = 1000.0 + CloudView.MORPH_WAIT_MAX_S - 0.01
-        v._tick()
-        assert v.morph[4] is None                 # the cap has not been reached yet
-        clock["now"] = 1000.0 + CloudView.MORPH_WAIT_MAX_S + 0.01
-        v._tick()
-        assert v.morph[4] == clock["now"]         # the cap starts the fade
-        # A fresh picture: the first delivery installed starts the fade at once.
-        v.morph = (1000.0, None, (1.0, 0.0, 0.0), CloudView.MORPH_WAIT_FIRST, None)
-        clock["now"] = 1000.2
-        v.clouds[0].loaded = True
-        v._tick()
-        assert v.morph[4] == 1000.2
-        # Once the fade runs, it ends after MORPH_S like every other morph.
-        clock["now"] = 1000.2 + CloudView.MORPH_S
-        v._tick()
-        assert v.morph is None
-    finally:
-        v.close()
-
-
 def test_first_delivery_after_landing_glides_without_jumping(qapp, tmp_path, monkeypatch):
-    """A growing first cell delivery arriving after the flight has landed must
-    glide the resting camera, the grown cloud's radius and the relaxed sibling
-    homes smoothly instead of snapping them in a single frame."""
-    v, clock = _landing_morph_view(qapp, tmp_path, monkeypatch, 1000.0)
+    """A growing first cell delivery arriving at rest must glide the resting
+    camera, the grown cloud's radius and the relaxed sibling homes smoothly
+    instead of snapping them in a single frame."""
+    v, clock = _resting_delivery_view(qapp, tmp_path, monkeypatch, 1000.0)
     try:
         v.resize(2560, 1371)
         big = Cloud(10, "big", "a/big", 900, 10, 1, "dir",
@@ -2834,8 +2598,6 @@ def test_first_delivery_after_landing_glides_without_jumping(qapp, tmp_path, mon
         v.sim_t = clock["now"]
         v._rest_cam = None
         fit0 = v._fit_all()
-        v.morph = (clock["now"], None, fit0, CloudView.MORPH_WAIT_FIRST, None)
-        # Seed resting state over two quiet frames before the first delivery arrives.
         for _ in range(2):
             clock["now"] += 1.0 / 60.0
             v._tick()
@@ -2846,7 +2608,6 @@ def test_first_delivery_after_landing_glides_without_jumping(qapp, tmp_path, mon
             return [(ox + c.x * s, oy + c.y * s, c.r * s) for c in v.clouds]
 
         prev = screen_of()
-        # First delivery grows `big` and pushes `side`'s home outward.
         grown_hull = 840.0
         new_homes = [(-46.0, 0.0), (948.0, -46.0)]
         v.loader.settled[v.loader.gen, 0] = new_homes
@@ -2856,9 +2617,8 @@ def test_first_delivery_after_landing_glides_without_jumping(qapp, tmp_path, mon
         clock["now"] += 1.0 / 60.0
         v._tick()
         assert big.loaded is True
-        assert v.morph[4] == clock["now"]         # waiting morph released on first delivery
         fit1 = v._fit_all()
-        assert fit1[0] < fit0[0] * 0.9            # scene bounds actually grew
+        assert fit1[0] < fit0[0] * 0.9
 
         # On the delivery frame itself: camera and clouds must not snap.
         cam1 = v._fit()
@@ -3275,7 +3035,7 @@ def test_go_back_and_forward_do_not_mutate_history_when_loader_dead(qapp):
     view._loader_dead = True
     view.loader = None
     view.folder_id = 20
-    view.zoom = None
+    view._init_nav_state()
     view.back_stack = [10]
     view.fwd_stack = [30]
     view.go_back()
@@ -3289,16 +3049,13 @@ def test_go_back_and_forward_do_not_mutate_history_when_loader_dead(qapp):
     view._nav_hist_saved = ([10], [30])
     view.back_stack = [10, 20]
     view.fwd_stack = []
-    view.zoom = ("in-flight",)
-    view._pending_nav = ("arrive",)
-    view._scene_in = object()
+    view._nav_pending = {"kind": "in", "target": 99}
     view._bar_keep = True
     view.bar_pending = ("dummy",)
     view._scene_failed(RuntimeError("missing folder"))
     assert view.back_stack == [10]
     assert view.fwd_stack == [30]
-    assert view.zoom is None
-    assert view._pending_nav is None and view._scene_in is None
+    assert view._nav_pending is None
     assert view._bar_keep is False
     assert view.bar_pending is None
 

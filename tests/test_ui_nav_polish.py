@@ -89,7 +89,7 @@ def _paint_view(qapp, width: int = 1280, height: int = 800):
     view.clouds = []
     view.motion = False
     view.glow = {}
-    view.zoom = view.morph = None
+    view._init_nav_state()
     view.search_fly = view.search_cam = view.search_pulse = None
     view.sprites = {}
     view.sprite_family = {}

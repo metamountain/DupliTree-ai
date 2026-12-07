@@ -703,7 +703,7 @@ def test_search_enter_navigates_and_centers_the_hit(qapp, tmp_path, monkeypatch)
         def settled() -> bool:
             return (v.search_fly is None and v.search_pulse is None
                     and v.search_pending is None and v.search_cam is not None
-                    and v.zoom is None and v.morph is None and v._pending_nav is None
+                    and not v._nav_busy()
                     and all(c.loaded for c in v.clouds))
         wall = time.perf_counter()
         while not settled() and time.perf_counter() - wall < 30.0:

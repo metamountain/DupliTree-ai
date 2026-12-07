@@ -712,16 +712,9 @@ void main() {
         // cannot carry an outline), otherwise the untouched base colour
         col = premul(mono > 0.5 ? monoMemb : base.rgb, cover);
     } else if (kind < 4.5) {
-        // dust: faint grey fill and a dotted rim (1 on, 2 off, like Qt::DotLine);
-        // the dust puff is an amoeba, so the rim follows its contour.  Shared by
-        // colour and mono alike (already greyscale; specks draw on top).
-        col = premul(vec3(120.0 / 255.0), 40.0 / 255.0 * cover);
-        if (abs(d - reff) < 1.2) {
-            float arc = (atan(p.y, p.x) + 3.14159265) * reff;
-            float dot_on = step(fract(arc / 3.0), 1.0 / 3.0 + 0.05);
-            vec3 pen = mix(vec3(106.0 / 255.0), vec3(200.0 / 255.0), glow);
-            col = over(col, premul(pen, dot_on * ring(d, reff, 1.0)));
-        }
+        // dust: a barely visible grey fill, no rim (the specks carry the look);
+        // hover lifts the fill.  Shared by colour and mono alike.
+        col = premul(vec3(120.0 / 255.0), mix(8.0, 24.0, glow) / 255.0 * cover);
     } else if (kind < 5.5) {
         // removed file: dashed outline only
         if (abs(d - r) < 1.2) {

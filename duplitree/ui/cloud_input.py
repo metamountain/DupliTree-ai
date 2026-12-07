@@ -62,12 +62,12 @@ class CloudInput:
         self.hover_menu = self._menu_contains(p)
         self.hover_bar = None
         if self.search_open:
-            self.hover_cloud, self.hover_dot, self.hover_group, self.hover_link = -1, None, None, -1
+            self.hover_cloud, self.hover_ring, self.hover_dot, self.hover_group, self.hover_link = -1, -1, None, None, -1
             self._search_hover(p)
             return
         s, ox, oy = self._fit()
         t = self._now()
-        self.hover_cloud, self.hover_dot = -1, None
+        self.hover_cloud, self.hover_ring, self.hover_dot = -1, -1, None
         self.hover_bar = None if (self.help_open or self.panel is not None) else self._bar_hover_name(p)
         best = None
         inv_s = 1.0 / max(s, 1e-9)
@@ -97,6 +97,22 @@ class CloudInput:
                     if math.hypot(px - x, py - y) <= max(rr, 3.0) and (best is None or d.r < best[0]):
                         best = (d.r, ci, di)
         self.hover_cloud = hover_ci
+        if hover_ci < 0:
+            ring_ri = -1
+            ring_d = 0.0
+            ring_clouds = getattr(self, "_ring_clouds", ())
+            for ri, rc in enumerate(ring_clouds):
+                if getattr(rc, "_body_alpha", 1.0) < 0.08:
+                    continue
+                rcx, rcy = ox + rc.x * s, oy + rc.y * s
+                rr_r = max(rc.r * s, 8.0)
+                dist_r = math.hypot(px - rcx, py - rcy)
+                if dist_r <= rr_r:
+                    if ring_ri < 0 or dist_r < ring_d:
+                        ring_ri, ring_d = ri, dist_r
+                    elif dist_r == ring_d and rc.r < ring_clouds[ring_ri].r:
+                        ring_ri, ring_d = ri, dist_r
+            self.hover_ring = ring_ri
         keep = (self.focus is not None and self.focus[0] < len(self.clouds) and self.focus[0] == self.hover_cloud
                 and math.hypot(px - self.focus_anchor[0], py - self.focus_anchor[1]) < 24)
         if keep:
@@ -211,6 +227,12 @@ class CloudInput:
             self.navigate(self.crumb_rects[self.hover_crumb][1])
         elif button == Qt.LeftButton and self.hover_cloud >= 0:
             self.navigate(self._hover_folder())
+        elif button == Qt.LeftButton and getattr(self, "hover_ring", -1) >= 0:
+            ring_clouds = getattr(self, "_ring_clouds", ())
+            if self.hover_ring < len(ring_clouds):
+                rc = ring_clouds[self.hover_ring]
+                if rc.kind == "dir" and rc.id is not None:
+                    self.navigate(rc.id)
         self.update()      # panel close/open and toasts must paint without a running animation (F13)
 
     def wheelEvent(self, event) -> None:
@@ -219,14 +241,20 @@ class CloudInput:
             self._update_hover()
         delta = event.angleDelta().y()
         if (not delta or self.help_open or self.panel is not None
-                or self.zoom is not None or getattr(self, "_pending_nav", None) is not None):
-            return                          # one step per zoom animation, however fast the wheel spins
+                or getattr(self, "_nav_pending", None) is not None):
+            return                          # one step per pending navigation
         if self.search_open:
             return                          # like the help overlay: the field takes the input
         if delta < 0:
             self.go_up()
         elif self.hover_cloud >= 0:
             self.navigate(self._hover_folder())
+        elif getattr(self, "hover_ring", -1) >= 0:
+            ring_clouds = getattr(self, "_ring_clouds", ())
+            if self.hover_ring < len(ring_clouds):
+                rc = ring_clouds[self.hover_ring]
+                if rc.kind == "dir" and rc.id is not None:
+                    self.navigate(rc.id)
 
     def _hover_folder(self) -> int | None:
         """The folder under the pointer: the hovered subfolder bubble (the one its
@@ -472,6 +500,15 @@ class CloudInput:
             is_folder_target = True
             folder_rel = self.folder_path
             can_delete = False
+        elif (0 <= getattr(self, "hover_ring", -1) < len(getattr(self, "_ring_clouds", ()))
+              and self._ring_clouds[self.hover_ring].kind == "dir"):
+            rc = self._ring_clouds[self.hover_ring]
+            provisional_folder = rc.id is None or rc.id < 0
+            name, path = rc.name, os.path.join(self.root_dir, rc.path.replace("/", os.sep))
+            delete_kind, delete_rel, delete_size, delete_n = "folder", rc.path, rc.bytes, rc.files
+            is_folder_target = True
+            folder_rel = rc.path
+            can_delete = True
         else:
             return False
         menu = self._new_menu()
@@ -524,7 +561,7 @@ class CloudInput:
     def leaveEvent(self, event) -> None:
         self.mouse = None
         self._mouse_dirty = False
-        self.hover_cloud, self.hover_dot = -1, None
+        self.hover_cloud, self.hover_ring, self.hover_dot = -1, -1, None
         self.hover_link, self.hover_group = -1, None
         self.hover_bar = None
         self.hover_menu = False

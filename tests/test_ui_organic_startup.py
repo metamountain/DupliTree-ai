@@ -959,100 +959,6 @@ def test_shallow_scene_folder_names_visible_on_the_first_frame(qapp, tmp_path):
     view.close()
 
 
-def test_zoom_out_morph_never_blacks_the_neighbouring_bubbles(qapp, tmp_path):
-    """A zoom-out morph (r = 0.35, wait = 0) draws an opaque screenshot; the
-    clip to the target parent circle must keep the black background from
-    overwriting a neighbouring bubble outside that circle, while the picture
-    content still lands inside it."""
-    root = tmp_path / "morph"
-    (root / "Parent").mkdir(parents=True)
-    (root / "Neighbour").mkdir(parents=True)
-    (root / "Parent" / "p.bin").write_bytes(b"p" * 5000)
-    (root / "Neighbour" / "n.bin").write_bytes(b"n" * 5000)
-
-    view = RasterCloudView(None)
-    view._frame_timer.stop()
-    view.resize(640, 480)
-    view.begin_startup_scan(str(root))
-    view.enter_live_scan_view(str(root), prepare_shallow_scene(str(root), 640, 480))
-    view.motion = False
-    view.fade_t0 = 0.0
-
-    parent = next(c for c in view.clouds if c.name == "Parent")
-    neighbour = next(c for c in view.clouds if c.name == "Neighbour")
-    # A fixed geometry: the neighbour sits 1.5 parent radii away on a line -
-    # outside the clip circle, close enough that the shrunk screenshot
-    # rectangle covers both the neighbour and part of the parent circle.
-    for c in view.clouds:
-        c.hx = c.x = c.sx = 0.0
-        c.hy = c.y = c.sy = 0.0
-    parent.x = parent.hx = 0.0
-    neighbour.x = neighbour.hx = parent.r * 1.5
-    s, ox, oy = view._fit()
-    r = 0.35
-    c0x, c0y = ox + parent.x * s, oy + parent.y * s
-    c1x, c1y = ox + neighbour.x * s, oy + neighbour.y * s
-    assert c1x - c0x > parent.r * s, "the neighbour must sit outside the clip circle"
-
-    # Baseline frame without the morph: the neighbour's centre holds its membrane.
-    base = view.grab().toImage()
-    base_pix = base.pixelColor(round(c1x), round(c1y))
-    assert base_pix != theme.color("bg"), "the neighbour bubble must be visible before the morph"
-
-    # The screenshot: solid black (the zoom-out case).  Its shrunk rectangle
-    # (224 x 168 px) is centred on the neighbour, so the neighbour centre is
-    # inside it while the parent's clip circle overlaps it as well.
-    pic = QImage(640, 480, QImage.Format_ARGB32)
-    pic.fill(0xFF000000)
-    origin_x, origin_y = c1x - 112.0, c1y - 84.0
-    mox, moy = (ox - origin_x) / r, (oy - origin_y) / r
-    # One bright 40 px block centred on the point that lies inside BOTH the
-    # clip circle (0.75 clip_r from the parent centre) and the shrunk
-    # rectangle: the picture content must still draw there.
-    mid = (c0x + parent.r * s * 0.75, c0y)
-    bpx, bpy = (mid[0] - origin_x) / r, (mid[1] - origin_y) / r
-    painter = QPainter(pic)
-    painter.fillRect(QRectF(bpx - 20, bpy - 20, 40, 40), 0xFFFF0000)
-    painter.fillRect(QRectF(300, 220, 40, 40), 0xFFFFFFFF)
-    painter.end()
-    # The morph pic is a QPixmap in production (the widget's grab); the paint
-    # draws it with drawPixmap, so the test converts its image the same way.
-    pic = QPixmap.fromImage(pic)
-    # The morph tuple's wait index is the target cloud the clip circle is cut
-    # around: the parent's real position in the list, not index 0.
-    view.morph = (time.monotonic(), pic, (s / r, mox, moy),
-                 view.clouds.index(parent), None)
-    frame = view.grab().toImage()
-
-    assert frame.pixelColor(round(c1x), round(c1y)) == base_pix, \
-        "the black screenshot background must not overwrite the neighbouring bubble"
-    # The bright block's red lands inside the clip circle, lightened onto the
-    # scene there: the pixel is no longer the baseline membrane and its red
-    # channel is saturated.
-    mid_pix = frame.pixelColor(round(mid[0]), round(mid[1]))
-    assert mid_pix != base.pixelColor(round(mid[0]), round(mid[1])), \
-        "the screenshot content must still draw inside the clip circle"
-    assert mid_pix.red() >= 200, "the red block must dominate the pixel"
-    view.morph = None
-    view.close()
-
-
-def test_zoom_out_without_target_keeps_chrome_on_light_background(qapp, monkeypatch):
-    view = RasterCloudView(None)
-    view._frame_timer.stop()
-    monkeypatch.setattr(theme.current(), "bg", "#ffffff")
-    s, ox, oy = view._fit()
-    pic = QPixmap(view.size())
-    pic.fill(Qt.black)
-    view.morph = (time.monotonic(), pic, (s * 2, ox, oy), -1, None)
-    calls = []
-    monkeypatch.setattr(view, "_paint_header", lambda qp: calls.append(qp.isActive()))
-    frame = view.grab().toImage()
-    assert calls == [True]
-    assert frame.pixelColor(view.width() // 2, view.height() // 2) == theme.color("bg")
-    view.close()
-
-
 def test_live_scan_repaints_on_save_progress_and_hover(qapp, tmp_path, monkeypatch):
     (tmp_path / "A").mkdir()
     view = RasterCloudView(None)
@@ -1460,7 +1366,7 @@ def test_leave_folder_releases_loader_connection_and_search(qapp, tmp_path):
     view.__dict__["link_cam"] = (3.0, 100.0, 100.0)
     view.panel = {"cancel": False}
     view._scene_seq = 7
-    view._pending_nav = ("zoomout",)
+    view._nav_pending = {"kind": "out", "target": 1}
 
     view.leave_folder()
     worker.join(timeout=2.0)
@@ -1472,7 +1378,7 @@ def test_leave_folder_releases_loader_connection_and_search(qapp, tmp_path):
     assert view.search_cam is None and view.search_fly is None and view.search_pending is None
     assert view.__dict__.get("link_cam") is None
     assert view.panel is None
-    assert view._scene_seq == 0 and view._pending_nav is None
+    assert view._scene_seq == 0 and view._nav_pending is None
     assert view.con is None, "the database connection must be closed and released"
     assert view.loader is None and not loader.is_alive(), "the loader thread must be stopped"
     view._tick()      # the frame timer keeps running on the start screen: no loader access

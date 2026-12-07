@@ -137,32 +137,17 @@ class CloudLabels:
         return round(v * d) / d
 
     def _label_s(self, s: float) -> float:
-        """Camera scale used for label elision widths (F10).  While a navigation is
-        running the scale is the one the navigation starts from - the scene's fit for a
-        zoom-in, the inside blend's scale for a reverse zoom - so every label keeps the
-        text it had at the switch instead of re-eliding itself frame by frame as the
-        camera scale sweeps.  A view without an active navigation (and the debug tools'
-        bare views between frames) uses the live scale."""
-        zoom = self.__dict__.get("zoom")
-        if zoom is not None:
-            inside = zoom[3]
-            return inside[0] if inside is not None else self._fit_all()[0]
+        """Camera scale used for label elision widths (F10).  While a search or link
+        flight runs, labels keep the scale the flight started from instead of
+        re-eliding frame by frame; otherwise the live scale is used."""
         fly = self.__dict__.get("link_fly")
         if fly is not None:
-            # The link flight sweeps between the resting camera and the landing
-            # scale; the labels keep the text they had when the flight started
-            # instead of re-eliding frame by frame (the landing camera re-elides
-            # once at rest).
             return fly[3][0]
         cam = self.__dict__.get("link_cam")
         if cam is not None:
             return cam[0]
         fly = self.__dict__.get("search_fly")
         if fly is not None:
-            # The search flight sweeps between the resting camera and the landing
-            # scale; the labels keep the text they had when the flight started
-            # instead of re-eliding frame by frame (the landing camera re-elides
-            # once at rest).
             return fly[3][0]
         cam = self.__dict__.get("search_cam")
         if cam is not None:
@@ -676,17 +661,12 @@ class CloudLabels:
         halo_pad = 2.0 * self._glyph_ratio(self._sc_font)
         min_y = self.HEAD + 4.0
         max_y = float(h - self.FOOT - 4.0)
-        zoom = self.__dict__.get("zoom")
-        focus_ci = zoom[1] if zoom is not None and 0 <= zoom[1] < len(self.clouds) else -1
         hover = self.hover_cloud
         order = sorted((ci for ci, p in enumerate(parts) if len(p) > 2),
                        key=lambda ci: -self.clouds[ci].bytes)
         if hover in order:
             order.remove(hover)
             order.insert(0, hover)
-        if focus_ci in order:
-            order.remove(focus_ci)
-            order.insert(0, focus_ci)
         placed: list[QRectF] = list(exclude) if exclude else []
         added_boxes: list[QRectF] = []
         resolved: list[tuple] = []
@@ -746,12 +726,12 @@ class CloudLabels:
         frame_rects = self.__dict__.get("_frame_label_rects")
         exclude = self.__dict__.get("_frame_exclude_rects") or ()
         hover = self.hover_cloud
-        zoom = self.__dict__.get("zoom")
-        focus_ci = zoom[1] if zoom is not None else -1
         parts = [self._cloud_label_part(c, s, ox, oy, w, h,
-                                        force=(i == hover or i == focus_ci))
+                                        force=(i == hover))
+                 if (not getattr(c, "_coalescing", False) and getattr(c, "_body_alpha", 1.0) >= 0.18)
+                 else (c.r, c.bytes)
                  for i, c in enumerate(self.clouds)]
-        key = (s, ox, oy, w, h, id(self.clouds), self.total, hover, focus_ci, *parts)
+        key = (s, ox, oy, w, h, id(self.clouds), self.total, hover, *parts)
         hits = self.cloud_label_cache.get(key)
         added_boxes = self.__dict__.get("_cloud_label_boxes_cache", {}).get(key)
         if hits is None or added_boxes is None:
@@ -787,6 +767,58 @@ class CloudLabels:
                 self._blit_glyph(qp, QPointF(xs, ys), self._glyphs(sub, self.font_small, col, self._sc_small))
             if faded:
                 qp.setOpacity(old)
+        self._paint_ring_labels(qp, s, ox, oy, w, h, frame_rects, exclude)
+
+    def _paint_ring_labels(self, qp: QPainter, s: float, ox: float, oy: float,
+                           w: int, h: int, frame_rects: list[QRectF] | None,
+                           exclude) -> None:
+        """Compact non-overlapping names for loose ring siblings (hovered first)."""
+        rings = getattr(self, "_ring_clouds", ())
+        if not rings:
+            return
+        scale = self._sc_small
+        lh = self._text_height(self.font_small, scale)
+        halo_pad = 2.0 * self._glyph_ratio(scale)
+        min_y = self.HEAD + 4.0
+        max_y = float(h - self.FOOT - 4.0)
+        hover_ring = getattr(self, "hover_ring", -1)
+        placed: list[QRectF] = list(frame_rects) if frame_rects is not None else []
+        order = sorted(
+            range(len(rings)),
+            key=lambda ri: (0 if ri == hover_ring else 1, -rings[ri].r * s),
+        )
+        base_op = qp.opacity()
+        for ri in order:
+            rc = rings[ri]
+            if getattr(rc, "_coalescing", False) or getattr(rc, "_body_alpha", 1.0) < 0.18:
+                continue
+            rr = rc.r * s
+            is_hov = ri == hover_ring
+            if not is_hov and (rc.kind != "dir" or rr < 18.0):
+                continue
+            cx, cy = ox + rc.x * s, oy + rc.y * s
+            max_w = max(60.0, min(140.0, rr * 3.0))
+            txt = self._elide(self.font_small, rc.name, max_w)
+            tw = self._text_width(self.font_small, txt, scale) + halo_pad
+            xn = _clamp_x(self, cx - tw / 2.0, tw, w)
+            yn = self._sn(cy - rr - lh - 4.0)
+            if yn < min_y:
+                yn = self._sn(cy + rr + 4.0)
+            box = QRectF(xn - 2.0, yn - 1.0, tw + 4.0, lh + halo_pad + 2.0)
+            if not is_hov and not _fits_free(box, placed, min_y, max_y):
+                continue
+            if exclude and any(box.intersects(er) for er in exclude):
+                continue
+            placed.append(box)
+            if frame_rects is not None:
+                frame_rects.append(box)
+            col = (theme.color("mono_text") if self.look == "mono"
+                   else self._folder_col(rc.label_color))
+            op = base_op * getattr(rc, "_body_alpha", 1.0) * (1.0 if is_hov else 0.90)
+            qp.setOpacity(op)
+            self._blit_glyph(qp, QPointF(xn, yn),
+                             self._glyphs(txt, self.font_small, col, scale, True))
+        qp.setOpacity(base_op)
 
     def _paint_header(self, qp: QPainter) -> None:
         # Right top: duplicate count, kept cleanly left of the menu mark.
@@ -1187,6 +1219,14 @@ class CloudLabels:
                     lines.append(f"analysis: {', '.join(sorted(fmarks))}")
                 if c.kind == "dir":
                     lines.append("click to open")
+        elif 0 <= getattr(self, "hover_ring", -1) < len(getattr(self, "_ring_clouds", ())):
+            rc = self._ring_clouds[self.hover_ring]
+            lines = [rc.name, f"{human(rc.bytes)} · {rc.files:,} files · {rc.folders:,} folders"]
+            note = self._folder_note(rc.label_cat, rc.label_purity, rc.files)
+            if note:
+                lines.append(note)
+            if rc.kind == "dir":
+                lines.append("click to open")
         elif self.hover_bar is not None and self.show_type_bar:
             part = next(((n, b) for n, _c, b, _x0, _x1 in self._type_bar_segments() if n == self.hover_bar), None)
             if part is not None:
@@ -1233,6 +1273,11 @@ class CloudLabels:
                 note = self._folder_note(c.label_cat, c.label_purity, c.files)
                 sub = f"{human(c.bytes)} · {c.files:,} files" + (f" · {note}" if note else "")
                 title = c.name
+        elif 0 <= getattr(self, "hover_ring", -1) < len(getattr(self, "_ring_clouds", ())):
+            rc = self._ring_clouds[self.hover_ring]
+            note = self._folder_note(rc.label_cat, rc.label_purity, rc.files)
+            sub = f"{human(rc.bytes)} · {rc.files:,} files" + (f" · {note}" if note else "")
+            title = rc.name
         elif self.hover_bar is not None and self.show_type_bar:
             part = next(((n, b) for n, _c, b, _x0, _x1 in self._type_bar_segments() if n == self.hover_bar), None)
             if part is None:
@@ -1274,7 +1319,7 @@ class CloudLabels:
 
     def _overlay_exclude_rects(self) -> list[QRectF]:
         """Screen rects occupied by active hover boxes so scene labels never draw under them."""
-        if self.scene_only or self.panel is not None:
+        if self.panel is not None:
             return []
         out: list[QRectF] = []
         info = self._info_layout()
