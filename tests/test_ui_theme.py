@@ -46,7 +46,7 @@ EXPECTED_DEFAULTS = {
 
 # The membrane/dirt/cell look floats of the default theme (not colours, so they
 # are not in EXPECTED_DEFAULTS and get no settings colour row).
-LOOK_DEFAULTS = {"memb_tint": 0.17, "memb_opacity": 3.6, "dirt_strength": 1.81,
+LOOK_DEFAULTS = {"memb_tint": 0.2, "memb_opacity": 3.6, "dirt_strength": 1.81,
                  "dirt_light": 0.14, "dirt_shadow": 0.5,
                  "cell_brightness": 0.64, "cell_saturation": 1.04,
                  "cell_opacity": 1.46, "cell_gloss": 1.11,

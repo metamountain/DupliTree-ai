@@ -484,3 +484,39 @@ def test_cached_growing_cloud_settles_homes_for_its_generation(harness):
         assert harness.loader.take_homes(generation - 1, 0) is None
         homes = harness.loader.take_homes(generation, 0)
         assert homes and math.dist(*homes) >= hull + neighbor.pack - 1e-6
+
+
+def _cached_folders(loader) -> set:
+    while True:
+        try:
+            return {key[8] for key in tuple(loader._cache)}
+        except RuntimeError:       # the loader thread grew the cache meanwhile
+            continue
+
+
+def test_idle_loader_prefetches_subfolder_cells_so_a_click_hits_the_cache(harness):
+    import time
+    from duplitree.ui.cloud_loader import read_folder
+    root_id = harness.con.execute("SELECT parent_id FROM entries WHERE id = ?",
+                                  (harness.folder_id,)).fetchone()[0]
+    root = read_folder(harness.con, root_id, "R", clouds.MAX_CLOUDS)
+    assert any(c.id == harness.folder_id for c in root.clouds)
+    loader = harness.loader
+    loader.scene = root.clouds
+    loader.jobs.put((loader.gen, 0, root.clouds[0], 4, root.row[4], root_id))
+    harness.out.get(timeout=30)
+    deadline = time.monotonic() + 20
+    while harness.folder_id not in _cached_folders(loader) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert harness.folder_id in _cached_folders(loader), "the subfolder F was never prefetched"
+    time.sleep(0.5)                # let the prefetch of F's clouds finish
+    before = len(loader._cache)
+    # Going into F: open_folder's jobs for F's clouds are all cache hits now.
+    sub = read_folder(harness.con, harness.folder_id, "R", clouds.MAX_CLOUDS)
+    total = sub.row[4]
+    loader.gen += 1
+    for i, c in enumerate(sub.clouds):
+        k = max(4, min(220, int(clouds.FILE_BUDGET * c.bytes / max(total, 1)) + 4))
+        loader.jobs.put((loader.gen, i, c, k, total, harness.folder_id))
+        assert harness.out.get(timeout=30)[0] == loader.gen
+    assert len(loader._cache) == before

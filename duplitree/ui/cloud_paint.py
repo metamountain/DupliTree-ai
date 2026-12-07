@@ -276,6 +276,8 @@ class CloudPaint:
                     round(self.glow.get(("r", ri), 0.0) * 20),
                     bool(getattr(rc, "_coalescing", False)),
                     round(getattr(rc, "_body_alpha", 1.0) * 20),
+                    # Cells arriving or swapped in a ring sibling must rebuild the backdrop.
+                    id(rc.dots), len(rc.dots), round(getattr(rc, "_rad_scale", 1.0) * 100),
                 ) for ri, rc in enumerate(getattr(self, "_ring_clouds", ()))
                   if not self._dot_cull(ox + rc.x * s, oy + rc.y * s, rc.r * s, w_v, h_v))
                 gather_sig = tuple((

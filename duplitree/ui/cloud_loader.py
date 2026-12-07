@@ -10,7 +10,7 @@ import sqlite3
 from contextlib import closing
 import threading
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from zlib import crc32
 
@@ -29,6 +29,7 @@ EXT_CAT = {ext: i for i, (_, _, exts) in enumerate(CATEGORIES) for ext in exts.s
 #: ellipses (the shape vocabulary of tmp/look/cells.html, case-insensitive).
 ARCHIVE_EXTS = frozenset("zip 7z rar iso kra tar gz".split())
 TEXT_EXTS = frozenset("json txt csv xml md yaml yml ini log".split())
+DUST_MAX_SHARE = 0.4   # most of a packing level the "smaller files" puff may take by file count
 #: One trailing version token of a file name: a number (optionally v-prefixed),
 #: a bracketed number, or the words copy/kopie (120c version series).
 _VERSION_TAIL = re.compile(r"^(.*?)[\s_.\-]*(?:v?\d+|\(\d+\)|copy|kopie)$")
@@ -160,15 +161,12 @@ def folder_label(cat: int | str | None, purity: float, folder_bytes: int, parent
 
 
 def folder_tint(ext: str | None, purity: float) -> QColor | None:
-    """Membrane tint for a folder: the complement of its dominant extension colour, or neutral
-    grey when mixed, so the faint hull sets off the cells inside instead of repeating them."""
+    """Membrane tint for a folder: its dominant extension colour, or neutral grey when mixed."""
     if ext is None:
         return None
     if purity <= LABEL_SAT_NONE:
         return theme.color("label_mixed")
-    c = theme.extension_color(ext)
-    h, s, l, a = c.getHslF()
-    return QColor.fromHslF((h + 0.5) % 1.0 if h >= 0 else h, s, l, a)
+    return theme.extension_color(ext)
 
 
 def _dominant_extension(ext_bytes: dict[str, int], total_bytes: int) -> tuple[str | None, int | None, float]:
@@ -524,6 +522,9 @@ def dot_rows(dots, mono: bool = False) -> tuple:
 #: A jobs-queue entry that only wakes the loader thread (it is blocked on
 #: ``jobs.get()``); the loop then drains the scene-request queue at its top.
 _WAKE = object()
+PREFETCH = -1            # cell job index of a soft prefetch job: fills the cache, delivers nothing
+PREFETCH_PAUSE = 0.05    # least pause (s) after each prefetch job
+PREFETCH_SHARE = 0.8     # prefetch stops once the cache holds this share of its budget
 
 
 class Loader(threading.Thread):
@@ -574,13 +575,18 @@ class Loader(threading.Thread):
         # never reach the cache; a hit hands out another fresh copy of the snapshot.
         self._cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._cache_dots = 0
+        # Soft prefetch (see _next_job): subfolder ids of the scene of _prefetch_gen, then
+        # their clouds' cell jobs (cloud, k, total, folder_id).
+        self._prefetch: deque = deque()
+        self._prefetch_gen = -1
+        self._prefetch_t0: float | None = None
         # GPU row buffers prebuilt on this thread (dot_rows), keyed by (gen, cloud
         # index) until the view takes them.  A side channel keeps the delivery
         # queue in its five-element shape, which tools/bench_*.py also unpack.
         self._rowlock = threading.Lock()
         self._rowdata: dict[tuple[int, int], tuple | None] = {}
 
-    CACHE_MAX_DOTS = 12000    # budget of the delivery cache: at most this many dots
+    CACHE_MAX_DOTS = 60000    # budget of the delivery cache: at most this many dots
 
     @staticmethod
     def _copy_payload(dots, hull, groups):
@@ -884,279 +890,351 @@ class Loader(threading.Thread):
             if parked is not None:
                 job, parked = parked, None
             else:
-                job = self.jobs.get()
+                job = self._next_job(con)
             if job is None:
                 break
             if job is _WAKE:
                 continue      # only here to wake this thread: drain scene_jobs again
-            gen, idx, cloud, k, total, folder_id = job
-            if gen != self.gen or self._stopping.is_set():
-                continue
-            scene = self.scene
-            # Every job waits out a running zoom flight (quiet is clear during
-            # zoom).  Only the first job of a newly opened folder may run while
-            # the zoom plays so the first delivery arrives promptly for the
-            # landing picture's dissolve gate.
-            if not self.first:
-                # Park until the animation is over; a queued scene request or a
-                # stop interrupts the wait without rotating this job behind later
-                # clouds in self.jobs.
-                woken = False
-                while not self.quiet.is_set() and not self._stopping.is_set():
-                    if self._scene_wake.is_set():
-                        woken = True
-                        break
-                    self.quiet.wait(0.05)
-                    if self._scene_wake.is_set():
-                        woken = True
-                        break
-                if woken:
-                    if gen == self.gen and not self._stopping.is_set():
-                        parked = job
-                    continue
-            if gen != self.gen or self._stopping.is_set():
-                continue
-            self.first = False
-            t0 = time.perf_counter()
-            # The startup layout is visible before the first delivery. Its
-            # membranes already represent the folder byte totals.
-            content_radius = cloud.r if cloud.root_cloud else None
-            key = (cloud.kind, cloud.id, cloud.path, cloud.bytes, cloud.files,
-                   cloud.folders, k, total, folder_id, cloud.members,
-                   self.unwrap_subfolders, content_radius)
-            hit = self._cache.get(key)
-            if hit is not None:
-                self._cache.move_to_end(key)
-                dots, hull, groups = self._copy_payload(*hit[:3])
-                cloud.extension_bytes = dict(hit[3])
-                # The theme may have changed since the cached payload was packed.
-                self._cloud_label(cloud, dots, total, cloud.extension_bytes)
-                for g in groups:
-                    g.label_color = folder_label(g.label_ext, g.label_purity, g.bytes, cloud.bytes)
-                    g.tint = folder_tint(g.label_ext, g.label_purity)
-                self._settle_homes(gen, idx, scene, cloud, hull)
-                t1 = time.perf_counter()
-                job_look = self.look
-                self._publish_rows(gen, idx,
-                                   dot_rows(dots, mono=job_look == "mono") if dots else None,
-                                   job_look)
-                self.timings[idx] = ((t1 - t0) * 1e3,
-                                     (time.perf_counter() - t0) * 1e3 - (t1 - t0) * 1e3)
-                self.out.put((gen, idx, dots, hull, groups))
-                continue
-            if k == 0 and cloud.kind == "dir":
-                # LOD path for tiny satellite bubbles (task 72b): no file
-                # fetch, no subfolder groups, no pack, no GPU rows - just the
-                # recursive per-extension byte totals, so the bubble gets its
-                # real dominant content colour (label/tint) in well under a
-                # millisecond; the delivery carries the empty dots list.
-                totals, _counts, _group_bytes = self._extension_counts(con, cloud, [], folder_id, gen)
+            try:
+                gen, idx, cloud, k, total, folder_id = job
                 if gen != self.gen or self._stopping.is_set():
                     continue
-                cloud.extension_bytes = dict(totals)
-                self._cloud_label(cloud, [], total, cloud.extension_bytes)
-                self._cache[key] = ([], 0.0, [], dict(totals))
-                self.out.put((gen, idx, [], 0.0, []))
-                continue
-            if cloud.kind == "dir":
-                rows = con.execute(
-                    "SELECT path, name, size FROM entries WHERE path > ? AND path < ? AND is_dir = 0 "
-                    "ORDER BY size DESC LIMIT ?", (cloud.path + "/", cloud.path + "0", k)).fetchall()
-            elif cloud.kind == "loose":
-                rows = con.execute(
-                    "SELECT path, name, size FROM entries WHERE parent_id = ? AND is_dir = 0 "
-                    "ORDER BY size DESC LIMIT ?", (folder_id, k)).fetchall()
-            else:
-                rows = []
-            if gen != self.gen:
-                continue
-            t1 = time.perf_counter()
-            # Zero-byte files are real content: they get the minimum drawable size.
-            dots = [Dot(name, path, size, categorize(name, path)) for path, name, size in rows]
-            time.sleep(0)      # yield the GIL: the UI thread keeps its frames while we crunch
-            groups = (self._groups(con, cloud, dots, self.unwrap_subfolders)
-                      if cloud.kind == "dir" and cloud.id is not None else [])
-            types_started = time.perf_counter()
-            totals, counts, group_bytes = self._extension_counts(con, cloud, groups, folder_id, gen)
-            if gen != self.gen or self._stopping.is_set():
-                continue
-            types_done = time.perf_counter()
-            # One pass over the dots: per-group buckets and the loose list.  Only sums and
-            # lengths are taken of them, so the pre-sort order is irrelevant and these
-            # replace one loose filter plus one filter per group.
-            by_group: dict[int, list[Dot]] = {}
-            loose = []
-            # Dust-only extension byte totals per bucket (subtracting subfolder
-            # groups from loose totals and subtracting every displayed top-k file)
-            # so ext_bytes[ext] / counts[ext] matches the remaining dust pool.
-            dust_bytes: dict[int, dict[str, int]] = {
-                gi: dict(gb) for gi, gb in group_bytes.items()
-            }
-            loose_ebytes = dict(totals)
-            for gb in group_bytes.values():
-                for ext, nb in gb.items():
-                    loose_ebytes[ext] = max(0, loose_ebytes.get(ext, 0) - nb)
-            dust_bytes[-1] = loose_ebytes
-            for d in dots:
-                (by_group.setdefault(d.g, []) if d.g >= 0 else loose).append(d)
-                ext = theme.file_extension(d.name)
-                counts.setdefault(d.g, Counter())[ext] -= 1
-                eb = dust_bytes.get(d.g)
-                if eb is not None and ext in eb:
-                    eb[ext] = max(0, eb[ext] - d.size)
-            rest = cloud.bytes - sum(g.bytes for g in groups) - sum(d.size for d in loose)
-            rest_n = cloud.files - sum(g.files for g in groups) - len(loose)
-            # Count, not bytes: a folder of zero-byte files still shows its dust.
-            if rest_n > 0:
-                dots.append(Dot(f"{rest_n:,} smaller files", "", rest, OTHER, dust=rest_n))
-            for gi, g in enumerate(groups):
-                mine = by_group.get(gi, [])
-                g_rest = g.bytes - sum(d.size for d in mine)
-                g_rest_n = g.files - len(mine)
-                if g_rest_n > 0:
-                    rest_dot = Dot(f"{g_rest_n:,} smaller files", "", g_rest, OTHER,
-                                   dust=g_rest_n, g=gi)
-                    dots.append(rest_dot)
-                    # The group's inner pack must see its rest dot, so keep the
-                    # bucket in sync (it was built from the query dots only).
-                    by_group.setdefault(gi, []).append(rest_dot)
-            for d in dots:
-                d.r = world_radius(d.size, total) or MIN_DRAWABLE_RADIUS
-                d.phase = random.random() * math.tau
-                if d.dust:
-                    d.shape = gpu.AMOEBA
-                    path = groups[d.g].path if d.g >= 0 else f"{folder_id}:{cloud.kind}:{cloud.path}"
-                    ebytes = dust_bytes.get(d.g)
-                    ref = (groups[d.g].bytes / max(groups[d.g].files, 1)
-                           if d.g >= 0 else cloud.bytes / max(cloud.files, 1))
-                    self._dust_specks(d, counts.get(d.g, Counter()), path, fallback=totals,
-                                      ext_bytes=ebytes, ref_bytes=ref)
-                else:
-                    ext = theme.file_extension(d.name)
-                    d.shape = (gpu.CAPSULE if ext in ARCHIVE_EXTS
-                               else gpu.ELLIPSE if ext in TEXT_EXTS else gpu.CIRCLE)
-            # Version series (chromosomes, 120c): per packing level - one
-            # subfolder group's files or the cloud's direct files - two or more
-            # non-dust dots with the same extension and the same name key form
-            # a series; its members take CHROMO before packing (status wins
-            # over capsule/ellipse), so they pack with the chromosome
-            # circumradius.
-            for level in (*by_group.values(), [d for d in dots if d.g < 0]):
-                series: dict[tuple[str, str], list] = {}
-                for d in level:
-                    if d.dust:
+                if idx != PREFETCH and self._prefetch_gen != gen:
+                    # A new scene: once its own cells are in, its subfolders load softly.
+                    self._prefetch_gen = gen
+                    self._prefetch = deque(c.id for c in sorted(self.scene, key=lambda c: -c.bytes)
+                                           if c.kind == "dir" and c.id is not None)
+                con.set_progress_handler(self._prefetch_yield if idx == PREFETCH else None, 20000)
+                scene = self.scene
+                # Every job waits out a running zoom flight (quiet is clear during
+                # zoom).  Only the first job of a newly opened folder may run while
+                # the zoom plays so the first delivery arrives promptly for the
+                # landing picture's dissolve gate.
+                if not self.first:
+                    # Park until the animation is over; a queued scene request or a
+                    # stop interrupts the wait without rotating this job behind later
+                    # clouds in self.jobs.
+                    woken = False
+                    while not self.quiet.is_set() and not self._stopping.is_set():
+                        if self._scene_wake.is_set():
+                            woken = True
+                            break
+                        self.quiet.wait(0.05)
+                        if self._scene_wake.is_set():
+                            woken = True
+                            break
+                    if woken:
+                        if gen == self.gen and not self._stopping.is_set():
+                            parked = job
                         continue
-                    vkey = _version_key(d.name)
-                    if vkey is not None:
-                        series.setdefault((theme.file_extension(d.name), vkey),
-                                          []).append(d)
-                for members in series.values():
-                    if len(members) >= 2:
-                        for d in members:
-                            d.shape = gpu.CHROMO
-            dots.sort(key=lambda d: -d.r)
-            # Pack with a hair of air between files, then measure with the true radii.
-            air = 0.015 * dots[0].r if dots else 0.0
-            for d in dots:
-                d.r += air
-            # Level 2: every subfolder group packs its own files; its membrane has the same density
-            # as a folder cloud (area = size / DENSITY), widened only if the pack does not fit.
-            for gi, g in enumerate(groups):
-                # A shaped dot packs with its circumradius (the temporary trick of
-                # `air`: scale in, pack, scale out); sort by the final packing
-                # radius so both the median gap and small-level pack() see the
-                # descending circumradii.  d.r itself stays the area-true radius.
-                mine = by_group.get(gi, [])
-                packed_r = [(d, d.r) for d in mine]
-                for d in mine:
+                if gen != self.gen or self._stopping.is_set():
+                    continue
+                if idx != PREFETCH:
+                    self.first = False
+                t0 = time.perf_counter()
+                # The startup layout is visible before the first delivery. Its
+                # membranes already represent the folder byte totals.
+                content_radius = cloud.r if cloud.root_cloud else None
+                key = (cloud.kind, cloud.id, cloud.path, cloud.bytes, cloud.files,
+                       cloud.folders, k, total, folder_id, cloud.members,
+                       self.unwrap_subfolders, content_radius)
+                hit = self._cache.get(key)
+                if hit is not None:
+                    self._cache.move_to_end(key)
+                    if idx == PREFETCH:
+                        continue
+                    dots, hull, groups = self._copy_payload(*hit[:3])
+                    cloud.extension_bytes = dict(hit[3])
+                    # The theme may have changed since the cached payload was packed.
+                    self._cloud_label(cloud, dots, total, cloud.extension_bytes)
+                    for g in groups:
+                        g.label_color = folder_label(g.label_ext, g.label_purity, g.bytes, cloud.bytes)
+                        g.tint = folder_tint(g.label_ext, g.label_purity)
+                    self._settle_homes(gen, idx, scene, cloud, hull)
+                    t1 = time.perf_counter()
+                    job_look = self.look
+                    self._publish_rows(gen, idx,
+                                       dot_rows(dots, mono=job_look == "mono") if dots else None,
+                                       job_look)
+                    self.timings[idx] = ((t1 - t0) * 1e3,
+                                         (time.perf_counter() - t0) * 1e3 - (t1 - t0) * 1e3)
+                    self.out.put((gen, idx, dots, hull, groups))
+                    continue
+                if k == 0 and cloud.kind == "dir":
+                    # LOD path for tiny satellite bubbles (task 72b): no file
+                    # fetch, no subfolder groups, no pack, no GPU rows - just the
+                    # recursive per-extension byte totals, so the bubble gets its
+                    # real dominant content colour (label/tint) in well under a
+                    # millisecond; the delivery carries the empty dots list.
+                    totals, _counts, _group_bytes = self._extension_counts(con, cloud, [], folder_id, gen)
+                    if gen != self.gen or self._stopping.is_set():
+                        continue
+                    cloud.extension_bytes = dict(totals)
+                    self._cloud_label(cloud, [], total, cloud.extension_bytes)
+                    self._cache[key] = ([], 0.0, [], dict(totals))
+                    if idx != PREFETCH:
+                        self.out.put((gen, idx, [], 0.0, []))
+                    continue
+                if cloud.kind == "dir":
+                    rows = con.execute(
+                        "SELECT path, name, size FROM entries WHERE path > ? AND path < ? AND is_dir = 0 "
+                        "ORDER BY size DESC LIMIT ?", (cloud.path + "/", cloud.path + "0", k)).fetchall()
+                elif cloud.kind == "loose":
+                    rows = con.execute(
+                        "SELECT path, name, size FROM entries WHERE parent_id = ? AND is_dir = 0 "
+                        "ORDER BY size DESC LIMIT ?", (folder_id, k)).fetchall()
+                else:
+                    rows = []
+                if gen != self.gen:
+                    continue
+                t1 = time.perf_counter()
+                # Zero-byte files are real content: they get the minimum drawable size.
+                dots = [Dot(name, path, size, categorize(name, path)) for path, name, size in rows]
+                time.sleep(0)      # yield the GIL: the UI thread keeps its frames while we crunch
+                groups = (self._groups(con, cloud, dots, self.unwrap_subfolders)
+                          if cloud.kind == "dir" and cloud.id is not None else [])
+                types_started = time.perf_counter()
+                totals, counts, group_bytes = self._extension_counts(con, cloud, groups, folder_id, gen)
+                if gen != self.gen or self._stopping.is_set():
+                    continue
+                types_done = time.perf_counter()
+                # One pass over the dots: per-group buckets and the loose list.  Only sums and
+                # lengths are taken of them, so the pre-sort order is irrelevant and these
+                # replace one loose filter plus one filter per group.
+                by_group: dict[int, list[Dot]] = {}
+                loose = []
+                # Dust-only extension byte totals per bucket (subtracting subfolder
+                # groups from loose totals and subtracting every displayed top-k file)
+                # so ext_bytes[ext] / counts[ext] matches the remaining dust pool.
+                dust_bytes: dict[int, dict[str, int]] = {
+                    gi: dict(gb) for gi, gb in group_bytes.items()
+                }
+                loose_ebytes = dict(totals)
+                for gb in group_bytes.values():
+                    for ext, nb in gb.items():
+                        loose_ebytes[ext] = max(0, loose_ebytes.get(ext, 0) - nb)
+                dust_bytes[-1] = loose_ebytes
+                for d in dots:
+                    (by_group.setdefault(d.g, []) if d.g >= 0 else loose).append(d)
+                    ext = theme.file_extension(d.name)
+                    counts.setdefault(d.g, Counter())[ext] -= 1
+                    eb = dust_bytes.get(d.g)
+                    if eb is not None and ext in eb:
+                        eb[ext] = max(0, eb[ext] - d.size)
+                rest = cloud.bytes - sum(g.bytes for g in groups) - sum(d.size for d in loose)
+                rest_n = cloud.files - sum(g.files for g in groups) - len(loose)
+                # Count, not bytes: a folder of zero-byte files still shows its dust.
+                if rest_n > 0:
+                    dots.append(Dot(f"{rest_n:,} smaller files", "", rest, OTHER, dust=rest_n))
+                for gi, g in enumerate(groups):
+                    mine = by_group.get(gi, [])
+                    g_rest = g.bytes - sum(d.size for d in mine)
+                    g_rest_n = g.files - len(mine)
+                    if g_rest_n > 0:
+                        rest_dot = Dot(f"{g_rest_n:,} smaller files", "", g_rest, OTHER,
+                                       dust=g_rest_n, g=gi)
+                        dots.append(rest_dot)
+                        # The group's inner pack must see its rest dot, so keep the
+                        # bucket in sync (it was built from the query dots only).
+                        by_group.setdefault(gi, []).append(rest_dot)
+                for d in dots:
+                    d.r = world_radius(d.size, total) or MIN_DRAWABLE_RADIUS
+                    d.phase = random.random() * math.tau
+                    if d.dust:
+                        d.shape = gpu.AMOEBA
+                        path = groups[d.g].path if d.g >= 0 else f"{folder_id}:{cloud.kind}:{cloud.path}"
+                        ebytes = dust_bytes.get(d.g)
+                        ref = (groups[d.g].bytes / max(groups[d.g].files, 1)
+                               if d.g >= 0 else cloud.bytes / max(cloud.files, 1))
+                        self._dust_specks(d, counts.get(d.g, Counter()), path, fallback=totals,
+                                          ext_bytes=ebytes, ref_bytes=ref)
+                    else:
+                        ext = theme.file_extension(d.name)
+                        d.shape = (gpu.CAPSULE if ext in ARCHIVE_EXTS
+                                   else gpu.ELLIPSE if ext in TEXT_EXTS else gpu.CIRCLE)
+                # Many small files carry few bytes: a byte-true dust puff would lock thousands of
+                # specks into a tiny circle.  Its area share follows the file count instead, up to
+                # DUST_MAX_SHARE of its packing level, so the specks spread through the bubble.
+                for d in dots:
+                    if d.dust:
+                        level = [o for o in dots if o.g == d.g and not o.dust]
+                        area = sum(o.r * o.r for o in level)
+                        share = min(DUST_MAX_SHARE, d.dust / (d.dust + len(level)))
+                        if area > 0.0:
+                            d.r = max(d.r, math.sqrt(area * share / (1.0 - share)))
+                # Version series (chromosomes, 120c): per packing level - one
+                # subfolder group's files or the cloud's direct files - two or more
+                # non-dust dots with the same extension and the same name key form
+                # a series; its members take CHROMO before packing (status wins
+                # over capsule/ellipse), so they pack with the chromosome
+                # circumradius.
+                for level in (*by_group.values(), [d for d in dots if d.g < 0]):
+                    series: dict[tuple[str, str], list] = {}
+                    for d in level:
+                        if d.dust:
+                            continue
+                        vkey = _version_key(d.name)
+                        if vkey is not None:
+                            series.setdefault((theme.file_extension(d.name), vkey),
+                                              []).append(d)
+                    for members in series.values():
+                        if len(members) >= 2:
+                            for d in members:
+                                d.shape = gpu.CHROMO
+                dots.sort(key=lambda d: -d.r)
+                # Pack with a hair of air between files, then measure with the true radii.
+                air = 0.015 * dots[0].r if dots else 0.0
+                for d in dots:
+                    d.r += air
+                # Level 2: every subfolder group packs its own files; its membrane has the same density
+                # as a folder cloud (area = size / DENSITY), widened only if the pack does not fit.
+                for gi, g in enumerate(groups):
+                    # A shaped dot packs with its circumradius (the temporary trick of
+                    # `air`: scale in, pack, scale out); sort by the final packing
+                    # radius so both the median gap and small-level pack() see the
+                    # descending circumradii.  d.r itself stays the area-true radius.
+                    mine = by_group.get(gi, [])
+                    packed_r = [(d, d.r) for d in mine]
+                    for d in mine:
+                        d.r *= gpu.SHAPE_CIRC[d.shape]
+                    mine = sorted(mine, key=lambda d: -d.r)
+                    inner = pack_colonies(mine, COLONY_GAP_RATIO * mine[(len(mine) - 1) // 2].r) if mine else 0.0
+                    for d, r0 in packed_r:
+                        d.r = r0
+                    # After the pack: the long axis of a capsule/ellipse sits
+                    # tangential to the group it was packed in (centre = origin).
+                    for d in mine:
+                        if d.shape in (gpu.CAPSULE, gpu.ELLIPSE):
+                            d.orient = math.atan2(d.y, d.x) + math.pi / 2
+                    _chromo_orient(mine)      # chromosomes point at their series
+                    time.sleep(0)   # yield the GIL between the group packs
+                    g.r = max(world_radius(g.bytes, total) / math.sqrt(clouds.DENSITY),
+                              inner * 1.03, air, MIN_DRAWABLE_RADIUS)
+                    g.dots = mine
+                # The cloud level: shaped loose dots pack with their circumradius
+                # (same temporary trick); the subfolder bubbles stay plain circles.
+                loose = [d for d in dots if d.g < 0]
+                packed_r = [(d, d.r) for d in loose]
+                for d in loose:
                     d.r *= gpu.SHAPE_CIRC[d.shape]
-                mine = sorted(mine, key=lambda d: -d.r)
-                inner = pack_colonies(mine, COLONY_GAP_RATIO * mine[(len(mine) - 1) // 2].r) if mine else 0.0
+                for g in groups:
+                    g.r += air
+                items = sorted(groups + loose, key=lambda it: -it.r)
+                # Colony layout of the cloud level; gap = COLONY_GAP_RATIO * the median item radius
+                # (the upper of the two middles).
+                hull = pack_colonies(items, COLONY_GAP_RATIO * items[(len(items) - 1) // 2].r) if items else 0.0
                 for d, r0 in packed_r:
                     d.r = r0
-                # After the pack: the long axis of a capsule/ellipse sits
-                # tangential to the group it was packed in (centre = origin).
-                for d in mine:
+                for d in loose:
                     if d.shape in (gpu.CAPSULE, gpu.ELLIPSE):
                         d.orient = math.atan2(d.y, d.x) + math.pi / 2
-                _chromo_orient(mine)      # chromosomes point at their series
-                time.sleep(0)   # yield the GIL between the group packs
-                g.r = max(world_radius(g.bytes, total) / math.sqrt(clouds.DENSITY),
-                          inner * 1.03, air, MIN_DRAWABLE_RADIUS)
-                g.dots = mine
-            # The cloud level: shaped loose dots pack with their circumradius
-            # (same temporary trick); the subfolder bubbles stay plain circles.
-            loose = [d for d in dots if d.g < 0]
-            packed_r = [(d, d.r) for d in loose]
-            for d in loose:
-                d.r *= gpu.SHAPE_CIRC[d.shape]
-            for g in groups:
-                g.r += air
-            items = sorted(groups + loose, key=lambda it: -it.r)
-            # Colony layout of the cloud level; gap = COLONY_GAP_RATIO * the median item radius
-            # (the upper of the two middles).
-            hull = pack_colonies(items, COLONY_GAP_RATIO * items[(len(items) - 1) // 2].r) if items else 0.0
-            for d, r0 in packed_r:
-                d.r = r0
-            for d in loose:
-                if d.shape in (gpu.CAPSULE, gpu.ELLIPSE):
-                    d.orient = math.atan2(d.y, d.x) + math.pi / 2
-            _chromo_orient(loose)        # chromosomes point at their series
-            time.sleep(0)      # yield the GIL after the pack before the rest of the job
-            for g in groups:
-                g.r -= air
-                for d in g.dots:
-                    d.x += g.x
-                    d.y += g.y
-                g.dots = []
-            for d in dots:
-                d.r -= air
-            if content_radius is not None and hull > content_radius:
-                # Group and dot centres are now in the same cloud coordinates.
-                # Scale them together before caching or building GPU rows.
-                scale = content_radius / hull
-                for cell in (*groups, *dots):
-                    cell.x *= scale
-                    cell.y *= scale
-                    cell.r *= scale
-                hull = content_radius
-            # A delivery that grows the cloud must also settle the whole scene's home
-            # layout: the view used to run that relax (40 iters over every cloud) inside
-            # its tick, freezing the UI for 75-257 ms per delivery (F3).  It now runs
-            # here, on the loader thread, on proxies of the homes only (the view's live
-            # positions are never touched); the settled homes go back with the delivery
-            # and are applied keeping every cloud's live offset.
-            self._settle_homes(gen, idx, scene, cloud, hull)
-            # The folder label colours are computed right here, next to the file
-            # data they describe (see _cloud_label / _group_labels): the results
-            # are stored on the cloud and its groups and travel with the
-            # delivery, so the view only ever looks them up.
-            self._cloud_label(cloud, dots, total, totals)
-            if groups:
-                self._group_labels(groups, by_group, cloud.bytes, group_bytes)
-            cloud.extension_bytes = dict(totals)
-            # The GPU row buffer travels with the delivery: building it here (pure
-            # Python + numpy, off the UI thread) keeps the one-time cost out of the
-            # frame that would otherwise pay it, so a cloud's files can never pop in
-            # after the scene fade (see dot_rows).
-            rows_started = time.perf_counter()
-            job_look = self.look
-            rowdata = dot_rows(dots, mono=job_look == "mono") if dots else None
-            time.sleep(0)   # yield the GIL around the row build
-            # Keep a clean copy for repeat visits (the delivered originals are the
-            # objects the view mutates from here on).
-            self._cache[key] = (*self._copy_payload(dots, hull, groups), totals)
-            self._cache_dots += len(dots)
-            while self._cache_dots > self.CACHE_MAX_DOTS and self._cache:
-                _, old = self._cache.popitem(last=False)
-                self._cache_dots -= len(old[0])
-            self._publish_rows(gen, idx, rowdata, job_look)
-            done = time.perf_counter()
-            self.timings[idx] = ((t1 - t0) * 1e3, (done - t1) * 1e3)
-            _log.debug("Cells for %s in %.1f ms (select %.1f, extensions %.1f, rows %.1f)",
-                       cloud.name, (done - t0) * 1e3, (t1 - t0) * 1e3,
-                       (types_done - types_started) * 1e3, (done - rows_started) * 1e3)
-            self.out.put((gen, idx, dots, hull, groups))
+                _chromo_orient(loose)        # chromosomes point at their series
+                time.sleep(0)      # yield the GIL after the pack before the rest of the job
+                for g in groups:
+                    g.r -= air
+                    for d in g.dots:
+                        d.x += g.x
+                        d.y += g.y
+                    g.dots = []
+                for d in dots:
+                    d.r -= air
+                if content_radius is not None and hull > content_radius:
+                    # Group and dot centres are now in the same cloud coordinates.
+                    # Scale them together before caching or building GPU rows.
+                    scale = content_radius / hull
+                    for cell in (*groups, *dots):
+                        cell.x *= scale
+                        cell.y *= scale
+                        cell.r *= scale
+                    hull = content_radius
+                # A delivery that grows the cloud must also settle the whole scene's home
+                # layout: the view used to run that relax (40 iters over every cloud) inside
+                # its tick, freezing the UI for 75-257 ms per delivery (F3).  It now runs
+                # here, on the loader thread, on proxies of the homes only (the view's live
+                # positions are never touched); the settled homes go back with the delivery
+                # and are applied keeping every cloud's live offset.
+                if idx != PREFETCH:
+                    self._settle_homes(gen, idx, scene, cloud, hull)
+                # The folder label colours are computed right here, next to the file
+                # data they describe (see _cloud_label / _group_labels): the results
+                # are stored on the cloud and its groups and travel with the
+                # delivery, so the view only ever looks them up.
+                self._cloud_label(cloud, dots, total, totals)
+                if groups:
+                    self._group_labels(groups, by_group, cloud.bytes, group_bytes)
+                cloud.extension_bytes = dict(totals)
+                # The GPU row buffer travels with the delivery: building it here (pure
+                # Python + numpy, off the UI thread) keeps the one-time cost out of the
+                # frame that would otherwise pay it, so a cloud's files can never pop in
+                # after the scene fade (see dot_rows).
+                rows_started = time.perf_counter()
+                job_look = self.look
+                rowdata = dot_rows(dots, mono=job_look == "mono") if dots and idx != PREFETCH else None
+                time.sleep(0)   # yield the GIL around the row build
+                # Keep a clean copy for repeat visits (the delivered originals are the
+                # objects the view mutates from here on).
+                self._cache[key] = (*self._copy_payload(dots, hull, groups), totals)
+                self._cache_dots += len(dots)
+                while self._cache_dots > self.CACHE_MAX_DOTS and self._cache:
+                    _, old = self._cache.popitem(last=False)
+                    self._cache_dots -= len(old[0])
+                if idx == PREFETCH:
+                    continue
+                self._publish_rows(gen, idx, rowdata, job_look)
+                done = time.perf_counter()
+                self.timings[idx] = ((t1 - t0) * 1e3, (done - t1) * 1e3)
+                _log.debug("Cells for %s in %.1f ms (select %.1f, extensions %.1f, rows %.1f)",
+                           cloud.name, (done - t0) * 1e3, (t1 - t0) * 1e3,
+                           (types_done - types_started) * 1e3, (done - rows_started) * 1e3)
+                self.out.put((gen, idx, dots, hull, groups))
+            except sqlite3.OperationalError:
+                # A prefetch query is interrupted (progress handler) for real work: it
+                # goes back to the front of the prefetch queue unless its scene is gone.
+                if idx != PREFETCH or not self._prefetch_yield():
+                    raise
+                if gen == self.gen:
+                    self._prefetch.appendleft((cloud, k, total, folder_id))
+
+    def _prefetch_yield(self) -> int:
+        """SQLite progress handler of a prefetch job: interrupt it for real work."""
+        return int(self.gen != self._prefetch_gen or self._scene_wake.is_set()
+                   or not self.jobs.empty() or self._stopping.is_set())
+
+    def _next_job(self, con: sqlite3.Connection):
+        """The next queued job.  With none queued, no zoom playing and room in the cache,
+        the subfolders of the current scene load into the delivery cache, softly: each
+        prefetch job is followed by at least as long a pause, so frames keep the GIL and
+        a later click into one of them finds its cells ready."""
+        while True:
+            spent = time.perf_counter() - self._prefetch_t0 if self._prefetch_t0 else 0.0
+            self._prefetch_t0 = None
+            if (not self._prefetch or self._prefetch_gen != self.gen
+                    or self._cache_dots > self.CACHE_MAX_DOTS * PREFETCH_SHARE):
+                return self.jobs.get()
+            try:
+                return self.jobs.get(timeout=max(PREFETCH_PAUSE, spent))
+            except queue.Empty:
+                pass
+            if not self.quiet.is_set():
+                continue
+            item = self._prefetch.popleft()
+            self._prefetch_t0 = time.perf_counter()
+            if isinstance(item, tuple):
+                return (self.gen, PREFETCH, *item)
+            from duplitree.ui.clouds import FILE_BUDGET, MAX_CLOUDS
+            con.set_progress_handler(self._prefetch_yield, 20000)
+            try:
+                scene = read_folder(con, item, "", MAX_CLOUDS)
+            except sqlite3.OperationalError:
+                if not self._prefetch_yield():
+                    raise
+                self._prefetch.appendleft(item)
+                continue
+            total = scene.row[4]
+            # The same cell budget open_folder gives each cloud, so the cache keys match.
+            self._prefetch.extendleft(reversed([
+                (c, max(4, min(220, int(FILE_BUDGET * c.bytes / max(total, 1)) + 4)), total, item)
+                for c in sorted(scene.clouds, key=lambda c: -c.bytes)[:32] if not c.root_cloud]))
 
     MAX_GROUPS = 30
 

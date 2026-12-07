@@ -22,7 +22,6 @@ from duplitree.ui.cloud_loader import (
     LABEL_SAT_FULL,
     LABEL_SAT_NONE,
     Cloud,
-    folder_tint,
     Dot,
     Group,
     Loader,
@@ -178,7 +177,7 @@ def test_loader_labels_travel_with_the_delivery_and_the_cache_replay(tmp_path, r
             assert cloud.label_purity == pytest.approx(90 * MB / c_bytes, abs=0.01)
             assert cloud.label_color is not None
             assert cloud.label_color != theme.color("label_mixed")
-            assert cloud.tint == folder_tint("mp4", 1.0) != theme.extension_color("mp4")
+            assert cloud.tint == theme.extension_color("mp4")
             assert [g.name for g in groups] == ["sub"]
             g = groups[0]
             assert g.label_ext == "mkv"
@@ -186,7 +185,7 @@ def test_loader_labels_travel_with_the_delivery_and_the_cache_replay(tmp_path, r
             assert g.label_purity == pytest.approx(1.0, abs=0.01)
             assert g.label_color is not None
             assert g.label_color == label_color("mkv", 1.0)
-            assert g.tint == folder_tint("mkv", 1.0)
+            assert g.tint == theme.extension_color("mkv")
             # the delivered groups carry their colours (the view only looks them up)
             assert [d.cat for d in dots if not d.dust][:3] == [VIDEO, VIDEO, VIDEO]
             if _visit == 0:

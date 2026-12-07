@@ -192,7 +192,7 @@ class Theme:
     # -- look -----------------------------------------------------------------------
     # Membrane, dirt and cell look values (floats, not colours: the settings colour
     # rows list only ``: str =`` fields; the Look sliders edit these directly).
-    memb_tint: float = 0.17      # membrane fill colour scale (base.rgb * memb_tint)
+    memb_tint: float = 0.2       # membrane fill colour scale (base.rgb * memb_tint)
     memb_opacity: float = 3.6    # membrane alpha scale before the dirt terms
     dirt_strength: float = 1.81  # dirt atlas light/shadow gain
     dirt_light: float = 0.14     # dirt light: added alpha and white mix

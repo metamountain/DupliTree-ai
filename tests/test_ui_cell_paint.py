@@ -426,7 +426,9 @@ def test_loader_shapes_by_extension_and_circumradius_packing(tmp_path):
     # d.r is the area-true radius: every dot carries the one membrane-fit
     # scale of the root cloud, so the circumradius packing never leaked into it.
     total = scene.row[4]
-    ratios = {round(d.r / (world_radius(d.size, total) or 6.0), 9) for d in dots}
+    ratios = {round(d.r / (world_radius(d.size, total) or 6.0), 9) for d in dots if not d.dust}
+    # The "smaller files" puff takes room by file count, never less than its byte share.
+    assert dust.r / (world_radius(dust.size, total) or 6.0) >= min(ratios)
     assert len(ratios) == 1, ratios
 
     # No two shapes overlap at their circumradii (pairwise).

@@ -137,10 +137,10 @@ def test_reset_look_button_restores_the_theme_defaults(qapp, restore_state):
     dlg._look_sliders["memb_tint"].setValue(90)
     dlg._look_sliders["cell_gloss"].setValue(300)
     dlg._look_reset_btn.click()
-    assert dlg.theme.memb_tint == theme.DEFAULT.memb_tint == 0.17
+    assert dlg.theme.memb_tint == theme.DEFAULT.memb_tint == 0.2
     assert dlg.theme.cell_gloss == theme.DEFAULT.cell_gloss == 1.11
-    assert dlg._look_sliders["memb_tint"].value() == 17
-    assert dlg._look_values["memb_tint"].text() == "0.17"
+    assert dlg._look_sliders["memb_tint"].value() == 20
+    assert dlg._look_values["memb_tint"].text() == "0.20"
     assert dlg._look_sliders["cell_gloss"].value() == 111
     assert not dlg._look_timer.isActive()          # a pending preview is dropped
     dlg.close()

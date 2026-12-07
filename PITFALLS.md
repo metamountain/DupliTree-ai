@@ -527,3 +527,11 @@ Evidence: `tests/test_ui_zoom_final.py::test_go_out_reverses_to_exact_parent_lay
 **Author:** agy (gemini-4-neon-high), 2026-12-07 · unverified
 Two coupled hazards when animating `Cloud` radii during navigation on a real snapshot (`tmp/bench_scan_D.sqlite`): (1) `_sync_bodies_to_clouds()` writes the animated radius into `c.r`, which the background `Loader` reads for `content_radius = cloud.r if cloud.root_cloud else None` (`cloud_loader.py:920`), causing cache misses and 61.9 px root-return drift; handing `self.loader.scene` / `jobs` pristine `dataclasses.replace(c, r=c._base_r, x=c.hx, y=c.hy)` copies in `_install_folder(..., keep_bodies=True)` restores 100 % cache hits and `0.000000 px` exact return; (2) when multiple clouds grow their `hull` in one folder (`D:\ -> Coding`: `LLAMA Bench` 544 -> 1126, `Krita` 197 -> 260), a later loader delivery's `homes` computed before the earlier growth can place homes inside a grown neighbour so pairwise repulsion locks the simulation at static equilibrium (`74.7 px` off target); calling `separate_cloud_homes()` on `grew` guarantees >= 2.2 px active clearance (`> REPEL_PAD = 1.0 px`) so every body settles cleanly in ~1.4 s. Also clear `self.links` immediately in `_start_zoom_in` / `_start_ring_switch` before replacing `self.clouds` or `_paint_links` raises `IndexError` on snapshots with duplicates.
 Evidence: `tmp/night/129-capture.py` on `tmp/bench_scan_D.sqlite`, `duplitree/ui/clouds.py`, `duplitree/ui/cloud_layout.py`, `duplitree/ui/cloud_motion.py`, `tests/test_ui_zoom_final.py`.
+
+## Task 132 findings
+- The loader prefetches the current scene's subfolders into its delivery cache when idle (`_next_job`):
+  a prefetch job (`idx == PREFETCH`) must deliver nothing (no `out`, rows or homes), uses the same
+  `k`/`total` formula as `open_folder` so the keys match, and is interrupted by a SQLite progress
+  handler the moment real work (new gen, queued job, scene request) arrives.
+- Ring-sibling cells live only in the cached backdrop: the backdrop key carries each ring cloud's
+  `dots` identity, and a probe that never repaints shows them empty (paint at least twice).
