@@ -626,8 +626,10 @@ class _CloudView(CloudStartup, CloudInput, CloudMotion, CloudDupes, CloudSearch,
         self.loader.scene = loader_clouds       # the worker settles grown scenes' homes (F3)
         self._cells_t0 = time.perf_counter()
         self._cells_logged = not clouds
-        order = sorted(range(len(clouds)), key=lambda i: not (first_path and clouds[i].id is not None and (
-            first_path == clouds[i].path or first_path.startswith(clouds[i].path + "/"))))
+        # The search target first, then cheapest first: one huge folder (millions of files,
+        # seconds of SQL) must not hold back every other bubble's cells and the progress bar.
+        order = sorted(range(len(clouds)), key=lambda i: (not (first_path and clouds[i].id is not None and (
+            first_path == clouds[i].path or first_path.startswith(clouds[i].path + "/"))), clouds[i].files))
         if len(clouds) > 32 and self.width() > 0 and self.height() > 0:
             s = self._fit_all()[0]
             crowded = True

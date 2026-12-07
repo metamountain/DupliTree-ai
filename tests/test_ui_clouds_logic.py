@@ -4111,3 +4111,36 @@ def test_click_target_is_the_hovered_subfolder_bubble(bare_view):
     assert bare_view._hover_folder() == 10
     c.kind, bare_view.hover_dot, bare_view.hover_group = "loose", None, (0, -1)
     assert bare_view._hover_folder() is None
+
+
+def test_click_on_a_drawn_folder_name_opens_that_folder(bare_view):
+    """A folder's name label (cloud or ring sibling) hovers and opens it like its bubble."""
+    view = _dupe_view(bare_view, sep=500.0, r=5.0, pairs=1)
+    view.motion = False
+    view.crumb_rects = []
+    view.search_open = False
+    view.help_open = False
+    view._menu_contains = lambda _p: False
+    view._bar_hover_name = lambda _p: None
+    view._bar_segment_at = lambda _p: None
+    view._dot_grid = lambda ci, c: (1000.0, {})
+    view.panel = None
+    view.toast = None
+    view.focus = None
+    view.focus_anchor = (0.0, 0.0)
+    view.hover_link = -1
+    view.links = []
+    view.startup_phase = None
+    view.width = lambda: 1000
+    view.height = lambda: 800
+    view._fit = lambda: (1.0, 100.0, 300.0)
+    view._now = lambda: 0.0
+    view.clouds[1].kind = "dir"
+    view._label_hits = [(QRectF(900.0, 20.0, 60.0, 14.0), False, 1)]
+    view.mouse = (930.0, 27.0)            # far from every bubble, on the label only
+    view._update_hover()
+    assert view.hover_cloud == 1
+    assert view._hover_folder() == view.clouds[1].id   # the press path navigates here
+    view.mouse = (10.0, 790.0)            # off the label: nothing hovered
+    view._update_hover()
+    assert view.hover_cloud == -1

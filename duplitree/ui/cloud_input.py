@@ -96,8 +96,14 @@ class CloudInput:
                     x, y, rr = self._dot_pos(c, d, s, ox, oy, t)
                     if math.hypot(px - x, py - y) <= max(rr, 3.0) and (best is None or d.r < best[0]):
                         best = (d.r, ci, di)
+        # A folder's drawn name label hovers and opens it like its bubble.
+        label = next(((ring, i) for box, ring, i in getattr(self, "_label_hits", ()) if box.contains(p)), None)
+        if hover_ci < 0 and best is None and label is not None and not label[0] and label[1] < len(self.clouds):
+            hover_ci = label[1]
         self.hover_cloud = hover_ci
-        if hover_ci < 0:
+        if hover_ci < 0 and label is not None and label[0] and label[1] < len(getattr(self, "_ring_clouds", ())):
+            self.hover_ring = label[1]
+        elif hover_ci < 0:
             ring_ri = -1
             ring_d = 0.0
             ring_clouds = getattr(self, "_ring_clouds", ())

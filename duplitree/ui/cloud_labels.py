@@ -725,6 +725,7 @@ class CloudLabels:
         w, h = self.width(), self.height()
         frame_rects = self.__dict__.get("_frame_label_rects")
         exclude = self.__dict__.get("_frame_exclude_rects") or ()
+        label_hits = self.__dict__.get("_label_hits")
         hover = self.hover_cloud
         parts = [self._cloud_label_part(c, s, ox, oy, w, h,
                                         force=(i == hover))
@@ -744,6 +745,8 @@ class CloudLabels:
                 frame_rects.append(box)
             if exclude and any(box.intersects(er) for er in exclude):
                 continue
+            if label_hits is not None:
+                label_hits.append((box, False, ci))
             xn, yn, xs, ys, name, sub = part[:6]
             glow = self.glow.get(("c", ci), 0.0)
             # The ramp alpha (part[9]) dims BOTH lines: the name blit and the size
@@ -782,6 +785,7 @@ class CloudLabels:
         min_y = self.HEAD + 4.0
         max_y = float(h - self.FOOT - 4.0)
         hover_ring = getattr(self, "hover_ring", -1)
+        label_hits = self.__dict__.get("_label_hits")
         placed: list[QRectF] = list(frame_rects) if frame_rects is not None else []
         order = sorted(
             range(len(rings)),
@@ -812,6 +816,8 @@ class CloudLabels:
             placed.append(box)
             if frame_rects is not None:
                 frame_rects.append(box)
+            if label_hits is not None:
+                label_hits.append((box, True, ri))
             col = (theme.color("mono_text") if self.look == "mono"
                    else self._folder_col(rc.label_color))
             op = base_op * getattr(rc, "_body_alpha", 1.0) * (1.0 if is_hov else 0.90)

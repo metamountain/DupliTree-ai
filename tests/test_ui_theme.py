@@ -19,10 +19,10 @@ EXPECTED_DEFAULTS = {
     "label_name": "#ebf0f5", "gone": "#c8c8c8", "white": "#ffffff",
     "folder_tint": "#5a6f96",
     "subfolder": "#9a9aa4", "label_mixed": "#afafb4",
-    "cat_images": "#5b8ab9", "cat_video": "#b96e5b", "cat_audio": "#a65bb9",
-    "cat_documents": "#b9b55b", "cat_archives": "#b9925b", "cat_models": "#825bb9",
-    "cat_programs": "#5b5eb9", "cat_build": "#b95b67", "cat_data": "#b95b8a",
-    "cat_3d": "#92b95b", "cat_fonts": "#b95ba9", "cat_text_logs": "#63b95b",
+    "cat_images": "#5b8ab9", "cat_video": "#b96e5b", "cat_audio": "#5bb9ad",
+    "cat_documents": "#b9b55b", "cat_archives": "#b9925b", "cat_models": "#a9c45b",
+    "cat_programs": "#5b7ab9", "cat_build": "#b95b67", "cat_data": "#5b9db9",
+    "cat_3d": "#7bb95b", "cat_fonts": "#b95ba9", "cat_text_logs": "#63b95b",
     "cat_code": "#5bb98a", "cat_other": "#9e9e9e",
     "dust_fill": "#787878",
     "dust_spark": "#dcdcdc", "share_loading": "#3c3c3c",
@@ -46,7 +46,7 @@ EXPECTED_DEFAULTS = {
 
 # The membrane/dirt/cell look floats of the default theme (not colours, so they
 # are not in EXPECTED_DEFAULTS and get no settings colour row).
-LOOK_DEFAULTS = {"memb_tint": 0.2, "memb_opacity": 3.6, "dirt_strength": 1.81,
+LOOK_DEFAULTS = {"memb_tint": 0.17, "memb_opacity": 3.6, "dirt_strength": 1.81,
                  "dirt_light": 0.14, "dirt_shadow": 0.5,
                  "cell_brightness": 0.64, "cell_saturation": 1.04,
                  "cell_opacity": 1.46, "cell_gloss": 1.11,

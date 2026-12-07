@@ -294,7 +294,7 @@ def test_membrane_colour_jpg_only_recursive_subfolder_and_mixed(tmp_path, restor
     })
     by_name = {c.name: c for c in loaded}
 
-    jpg_col = theme.extension_color("jpg")
+    jpg_col = folder_tint("jpg", 1.0)    # the hull wears the complement of the jpg colour
     assert by_name["OnlyJpg"].tint == jpg_col
     assert by_name["ParentWithSub"].tint == jpg_col
     assert len(by_name["ParentWithSub"].groups) == 1
@@ -314,8 +314,8 @@ def test_membrane_colour_jpg_only_recursive_subfolder_and_mixed(tmp_path, restor
     v.update = lambda: None
     new_theme = replace(theme.DEFAULT, label_mixed="#888888")
     v.apply_theme(new_theme)
-    assert by_name["OnlyJpg"].tint == theme.extension_color("jpg")
-    assert by_name["ParentWithSub"].tint == theme.extension_color("jpg")
+    assert by_name["OnlyJpg"].tint == folder_tint("jpg", 1.0)
+    assert by_name["ParentWithSub"].tint == folder_tint("jpg", 1.0)
     assert by_name["Mixed"].tint == theme.color("label_mixed")
     assert by_name["Mixed"].tint.name().lower() == "#888888"
 

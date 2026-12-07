@@ -46,7 +46,7 @@ FILE_CATEGORIES = [
     ("Code", "cat_code", "py js ts tsx c cpp h hpp cs java rs go json yaml yml toml html css ipynb ps1 bat mjs cjs pyi pl pm swift cmake sh lua kt"),
     ("Other", "cat_other", ""),
 ]
-_FAMILY_HUES = (210, 12, 288, 58, 35, 265, 238, 352, 330, 85, 310, 115, 150)
+_FAMILY_HUES = (210, 12, 175, 58, 35, 68, 238, 352, 186, 92, 310, 118, 150)
 # Early entries are the common formats. Farthest-point tones in (dh, sat, light)
 # keep both intra-family formats (e.g. jpg/png/psd) and neighbouring hue families distinct.
 _FILE_TONES = (
@@ -122,14 +122,14 @@ class Theme:
     # Anchors of the 14 file-type colours; the per-file tones are derived from them.
     cat_images: str = "#5b8ab9"
     cat_video: str = "#b96e5b"
-    cat_audio: str = "#a65bb9"
+    cat_audio: str = "#5bb9ad"
     cat_documents: str = "#b9b55b"
     cat_archives: str = "#b9925b"
-    cat_models: str = "#825bb9"
-    cat_programs: str = "#5b5eb9"
+    cat_models: str = "#a9c45b"
+    cat_programs: str = "#5b7ab9"
     cat_build: str = "#b95b67"
-    cat_data: str = "#b95b8a"
-    cat_3d: str = "#92b95b"
+    cat_data: str = "#5b9db9"
+    cat_3d: str = "#7bb95b"
     cat_fonts: str = "#b95ba9"
     cat_text_logs: str = "#63b95b"
     cat_code: str = "#5bb98a"
@@ -192,7 +192,7 @@ class Theme:
     # -- look -----------------------------------------------------------------------
     # Membrane, dirt and cell look values (floats, not colours: the settings colour
     # rows list only ``: str =`` fields; the Look sliders edit these directly).
-    memb_tint: float = 0.2       # membrane fill colour scale (base.rgb * memb_tint)
+    memb_tint: float = 0.17      # membrane fill colour scale (base.rgb * memb_tint)
     memb_opacity: float = 3.6    # membrane alpha scale before the dirt terms
     dirt_strength: float = 1.81  # dirt atlas light/shadow gain
     dirt_light: float = 0.14     # dirt light: added alpha and white mix

@@ -383,6 +383,7 @@ class CloudPaint:
         if startup_phase is None and self.analysis_badges:
             qp.setOpacity(fade)
             self._paint_badges(qp, s, ox, oy, t)
+        self._label_hits = []      # (box, ring?, index) of the folder names drawn this frame
         if labels_alpha > 0.01:
             self._frame_label_rects = []
             self._frame_exclude_rects = self._overlay_exclude_rects()

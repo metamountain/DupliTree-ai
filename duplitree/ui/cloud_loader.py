@@ -160,12 +160,15 @@ def folder_label(cat: int | str | None, purity: float, folder_bytes: int, parent
 
 
 def folder_tint(ext: str | None, purity: float) -> QColor | None:
-    """Membrane tint for a folder: its dominant extension colour, or neutral grey when mixed."""
+    """Membrane tint for a folder: the complement of its dominant extension colour, or neutral
+    grey when mixed, so the faint hull sets off the cells inside instead of repeating them."""
     if ext is None:
         return None
     if purity <= LABEL_SAT_NONE:
         return theme.color("label_mixed")
-    return theme.extension_color(ext)
+    c = theme.extension_color(ext)
+    h, s, l, a = c.getHslF()
+    return QColor.fromHslF((h + 0.5) % 1.0 if h >= 0 else h, s, l, a)
 
 
 def _dominant_extension(ext_bytes: dict[str, int], total_bytes: int) -> tuple[str | None, int | None, float]:
