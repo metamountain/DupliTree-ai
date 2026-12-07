@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Duplitree custom bootstrapper application (out-of-proc, WiX v6 Burn).
+  A .NET Framework 4.8 WinForms app: every Windows 10/11 machine has .NET
+  Framework 4.8+, so the bundle has no runtime prerequisites. Publish with:
+    dotnet publish -c Release
+  (RuntimeIdentifier win-x64 is fixed below; SelfContained stays false.)
+  The two runtime siblings next to the published exe must ship as bundle
+  payloads (see packaging\msi\Bundle.wxs):
+    - WixToolset.BootstrapperApplicationApi.dll (managed Burn BA API)
+    - mbanative.dll (pipe protocol bridge, from the NuGet package's runtimes)
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>DuplitreeBA</AssemblyName>
+    <RootNamespace>DuplitreeBA</RootNamespace>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationIcon>..\..\duplitree.ico</ApplicationIcon>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <AssemblyTitle>Duplitree Setup</AssemblyTitle>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- OSMF-EULA-marked package; free for non-revenue-generating use, restores
+         without an interactive acceptance step. See packaging\BUILD.md. -->
+    <PackageReference Include="WixToolset.BootstrapperApplicationApi" Version="6.0.2" />
+  </ItemGroup>
+  <!-- .NET Framework 4.8 targeting assemblies come from the installed Visual
+       Studio Build Tools. On a machine without VS, add instead:
+         <PackageReference Include="Microsoft.NETFramework.Reference.Assemblies" Version="1.0.3" PrivateAssets="all" /> -->
+</Project>

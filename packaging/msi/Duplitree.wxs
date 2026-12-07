@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Duplitree MSI (per-machine). Built by packaging\build_msi.ps1 via:
+    wix build Duplitree.wxs -ext WixToolset.UI.wixext -arch x64 `
+        -b <packaging\msi> -define DuplitreeVersion=<v> -define DistRoot=<dist> `
+        -bv "WixUILicenseRtf=<abs path to packaging\msi\license.rtf>"
+
+  Notes:
+  - WiX Toolset v6 (dotnet tool). Root is <Wix> with a single <Package> child (v4+ syntax);
+    no WixStandardLib, no heat. Files are harvested with the v5+ <Files> element from
+    dist/Duplitree, excluding the runtime tmp/ folder and stray snapshot databases
+    (per-user working data, never shipped).
+  - The license dialog (WixUI_InstallDir includes LicenseAgreementDlg) shows license.rtf,
+    an RTF rendering of the repo LICENSE (MIT); the build passes it via the WixUILicenseRtf bind variable (-bv),
+    overriding the WiX-built-in default.
+  - The Start menu shortcut uses working directory %LOCALAPPDATA%\Duplitree (directory
+    DuplitreeAppData) because the app writes its snapshot databases to a CWD-relative tmp/
+    folder (duplitree/cli.py default_db_path). The marker component creates that folder for
+    the user who installs so the first launch from the shortcut succeeds. Per-machine
+    install: the shortcut and the marker folder belong to the installing user; other users
+    on the same machine can run Duplitree.exe, but should launch it with a writable working
+    directory (e.g. create a shortcut with working directory %LOCALAPPDATA%\Duplitree).
+   - Both per-user-profile components key on HKCU registry values (ICE38/ICE43 for a
+     per-machine package) and the user-profile directories carry RemoveFolder rows (ICE64).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Duplitree"
+           Manufacturer="Duplitree"
+           Version="$(var.DuplitreeVersion)"
+           UpgradeCode="B7DC56AF-8040-44D9-8DBD-98481C7A03DC"
+           Language="1033"
+           Scope="perMachine"
+           InstallerVersion="200"
+           Compressed="yes">
+
+    <!-- ProductCode is generated per version; the stable UpgradeCode above makes newer
+         versions replace installed ones (MajorUpgrade blocks downgrades). -->
+    <MajorUpgrade AllowDowngrades="no"
+                  DowngradeErrorMessage="A newer version of Duplitree is already installed." />
+
+    <!-- Compressed="yes" makes the linker generate the Media record and embed the
+         cab automatically (an explicit <Media> would duplicate it, WIX0091). -->
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Anchor file Burn uses to detect an installed bundle via this MSI. -->
+    <Property Id="WixBundleInstalledFile" Value="Duplitree.exe" />
+
+    <!-- UI for running this MSI standalone; the bundle (DuplitreeSetup.exe) runs it silently. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLDIR" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLDIR" Name="Duplitree">
+        <!-- Harvest the PyInstaller output except runtime working data. -->
+        <Files Include="$(var.DistRoot)\Duplitree\**">
+          <Exclude Files="$(var.DistRoot)\Duplitree\tmp\**" />
+          <Exclude Files="$(var.DistRoot)\**\*.sqlite" />
+          <Exclude Files="$(var.DistRoot)\**\*.sqlite-shm" />
+          <Exclude Files="$(var.DistRoot)\**\*.sqlite-wal" />
+        </Files>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Per-user working directory for the app's CWD-relative snapshot folder. The marker
+         file makes the folder exist at install time (a plain Directory is not created).
+         Per-machine package in a user-profile directory: the component keys on an HKCU
+         registry value (ICE38) and a RemoveFolder row removes the
+         directory at uninstall when it is empty (ICE64); the app's runtime data
+         (tmp/, snapshots) is never deleted. -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="DuplitreeAppData" Name="Duplitree">
+        <!-- Explicit GUID: a registry keypath precludes a generated GUID (WIX0230).
+             This component owns HKCU\Software\Duplitree (keypath = the WorkDir value). -->
+        <Component Id="DuplitreeWorkDir" Guid="3022C8C2-312A-46AB-B367-C5AF737DC852">
+          <RegistryKey Root="HKCU" Key="Software\Duplitree">
+            <RegistryValue Name="WorkDir" Value="1" KeyPath="yes" />
+          </RegistryKey>
+          <File Source="workdir.keep" />
+          <RemoveFolder On="uninstall" Directory="DuplitreeAppData" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="StartMenuShortcutsFolder" Name="Duplitree">
+        <!-- Explicit GUID (WIX0230). ICE38/ICE43: a non-advertised shortcut in a
+             per-machine package must key on an HKCU registry value; the key itself
+             is owned by DuplitreeWorkDir. The .lnk is removed by the standard
+             RemoveShortcuts action; RemoveFolder covers ICE64 for this directory. -->
+        <Component Id="StartMenuShortcut" Guid="4AB15941-6A5E-419A-8E1B-E1BD8464D811">
+          <Shortcut Id="StartMenuShortcutApp"
+                    Name="Duplitree"
+                    Target="[INSTALLDIR]Duplitree.exe"
+                    WorkingDirectory="DuplitreeAppData" />
+          <RegistryKey Root="HKCU" Key="Software\Duplitree">
+            <RegistryValue Name="StartMenu" Value="1" KeyPath="yes" />
+          </RegistryKey>
+          <RemoveFolder On="uninstall" Directory="StartMenuShortcutsFolder" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+  </Package>
+</Wix>

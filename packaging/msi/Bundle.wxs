@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Duplitree bundle (DuplitreeSetup.exe). Built by packaging\build_msi.ps1 via:
+    wix build Bundle.wxs -ext WixToolset.BootstrapperApplications.wixext -arch x64 `
+        -b <packaging\msi> `
+        -define DuplitreeVersion=<v> `
+        -define DuplitreeMsi=<abs path to dist\installer\Duplitree.msi> `
+        -define EverythingExe=<abs path to portable Everything.exe> `
+        -define BAExe=<abs path to DuplitreeBA.exe> `
+        -define BAApi=<abs path to WixToolset.BootstrapperApplicationApi.dll> `
+        -define BANative=<abs path to mbanative.dll>
+
+  Notes:
+  - WiX Toolset v6 (dotnet tool). Custom out-of-proc bootstrapper application:
+    DuplitreeBA.exe (net48 WinForms) plus its two runtime siblings (managed API
+    assembly and mbanative.dll) as sibling payloads; Burn launches the BA exe
+    and the pipe protocol is handled by mbanative.dll. WixStdBA cannot show a
+    per-package options page, hence the custom BA.
+  - Everything (voidtools) is opt-in: variable INSTALL_EVERYTHING (string,
+    overridable on the command line, default "yes"). WiX v6 has no boolean
+    variable type and Burn treats any non-empty string as true in a condition,
+    so the BA normalizes the value to exactly "1"/"0" before planning and the
+    install condition compares against "1". The BA checks
+    HKLM\SOFTWARE\voidtools\Everything (plus the bundle's own install dir)
+    during detect and clears the variable when Everything is already installed;
+    Burn only uninstalls packages the bundle itself installed, so pre-existing
+    installations are never touched. Silent install switches per voidtools docs:
+    https://www.voidtools.com/support/everything/command_line_options/#installation
+  - The MSI (chain package 1, Vital) runs silently inside the bundle; standalone
+    msiexec use of Duplitree.msi keeps full WixUI_InstallDir behavior.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+
+  <Bundle Name="Duplitree"
+          Manufacturer="Duplitree"
+          Version="$(var.DuplitreeVersion)"
+          UpgradeCode="14D17E29-7D99-4A9E-85B3-694C56B97EED"
+          IconSourceFile="..\duplitree.ico"
+          Compressed="yes"
+          DisableModify="yes"
+          bal:CommandLineVariables="caseInsensitive">
+
+    <BootstrapperApplication SourceFile="$(var.BAExe)">
+      <Payload SourceFile="$(var.BAApi)" />
+      <Payload SourceFile="$(var.BANative)" />
+    </BootstrapperApplication>
+
+    <Variable Name="INSTALL_EVERYTHING" Type="string" Value="yes" bal:Overridable="yes" />
+
+    <Chain>
+      <MsiPackage Id="DuplitreeMsi"
+                  SourceFile="$(var.DuplitreeMsi)"
+                  Vital="yes"
+                  DisplayName="Duplitree" />
+
+      <!-- DetectCondition is always false: v6 bundles have no declarative registry
+           search, so the BA owns Everything detection (registry + file probe) and
+           steers the INSTALL_EVERYTHING variable. Burn persists the state of exes it
+           executed itself per related bundle, so it only uninstalls Everything when
+           a previous bundle version installed it; pre-existing installs are untouched. -->
+      <ExePackage Id="Everything"
+                  SourceFile="$(var.EverythingExe)"
+                  DisplayName="Everything (voidtools)"
+                  DetectCondition="0"
+                  InstallArguments="-install &quot;[ProgramFiles6432Folder]Everything&quot; -install-service"
+                  UninstallArguments="-uninstall &quot;[ProgramFiles6432Folder]Everything&quot;"
+                  InstallCondition="INSTALL_EVERYTHING = &quot;1&quot;"
+                  Vital="no" />
+    </Chain>
+
+  </Bundle>
+</Wix>
