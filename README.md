@@ -2,26 +2,33 @@
 
 ![Duplitree](docs/img/overview.png)
 
-Duplitree is a desktop cleanup tool for folder archives that have grown
-over years. It shows the archive as clouds of folders and file cells,
-finds duplicate candidates, and turns cleanup actions into an undoable
-plan. Everything runs on a read-only **snapshot** of the archive (a
-SQLite database created by the scan): analysis derives a plan from it;
-only executing a reviewed plan touches the disk.
+Duplitree gives you an overview of a folder archive that has grown over
+years. It shows the archive as clouds of folders and file cells, each true
+to scale and coloured by content, so you see at a glance where the space
+goes, what kind of files fill a folder, and how the tree is built. Finding
+duplicates is one tool on top of that overview, not its centre. Everything
+runs on a read-only **snapshot** of the archive (a SQLite database created
+by the scan); only executing a reviewed, undoable plan touches the disk.
 
 ## What it does
 
-- **Folder clouds.** The view draws the current folder as a field of
-  clouds: one cloud per subfolder, true to scale; the folder's largest
-  files are cells inside, coloured by file type. Zooming navigates the
-  folder tree.
-- **Duplicate candidates.** Files of equal size among the shown ones are
-  fingerprinted in the background; true copies are joined by links. Clicking
-  a link opens the pair's action panel: the files are verified byte by byte,
-  then one copy is kept and the other goes to the bin or to the OS trash.
-- **Undoable actions.** Duplicate actions and "Delete…" run as journaled
-  plan operations; every executed run can be reversed (`Ctrl+Z`, or
-  `execute.undo` from the journal), including binned items.
+- **Overview at a glance.** The current folder is a field of clouds: one
+  cloud per subfolder, sized by its bytes, its membrane tinted by its
+  dominant file type. The largest files are cells inside, coloured by type;
+  the many small ones gather as a fine dust that fills the rest of the
+  bubble. A file-type bar and folder labels with size and share complete
+  the picture.
+- **Explore the tree.** Click a cloud or its name to go in: its contents
+  pour out while the siblings move aside into a loose ring, still clickable.
+  Back, forward, zoom out and instant search walk the tree.
+- **Always responsive.** Scanning, database queries and layout run in
+  background threads. Visible clouds load first, cheapest first; when the
+  view is complete, the subfolders load softly in the background, so the
+  next click is usually instant and the frame rate stays smooth.
+- **Cleanup when you want it.** Duplicate candidates are fingerprinted in
+  the background and joined by links; a folder analysis proposes cleanups
+  for review. Every action (keep one copy, move, delete) is a journaled,
+  byte-verified plan operation that `Ctrl+Z` undoes.
 - **Read-only snapshot.** A scan writes only the snapshot database
   (`tmp/<folder name>.sqlite`); all analysis reads it and never modifies
   the folder.
