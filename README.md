@@ -5,8 +5,8 @@
 Duplitree gives you an overview of a folder archive that has grown over
 years. It shows the archive as clouds of folders and file cells, each true
 to scale and coloured by content, so you see at a glance where the space
-goes, what kind of files fill a folder, and how the tree is built. Finding
-duplicates is one tool on top of that overview, not its centre. Everything
+goes, what kind of files fill a folder, and how the tree is built. Duplicate
+search and cleanup tools build on that overview. Everything
 runs on a read-only **snapshot** of the archive (a SQLite database created
 by the scan); only executing a reviewed, undoable plan touches the disk.
 
